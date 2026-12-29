@@ -255,11 +255,10 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let b = &chunk[i * 4..i * 4 + 4];
-            *slot = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        for (slot, b) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*b);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
