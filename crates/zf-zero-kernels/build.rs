@@ -13,6 +13,7 @@ fn main() {
         "hdr_tonemap_pq",
         "cas_sharpen",
         "frame_warp",
+        "taa_resolve",
         "audio_spatial_mix",
     ];
 

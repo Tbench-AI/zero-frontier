@@ -131,6 +131,17 @@ extern "C" {
         warped: *mut f32,
     ) -> i32;
 
+    fn zero_taa_resolve_cpu(
+        h: u64,
+        w: u64,
+        alpha: f32,
+        curr_frame: *const f32,
+        history_frame: *const f32,
+        mv_x: *const f32,
+        mv_y: *const f32,
+        resolved: *mut f32,
+    ) -> i32;
+
     fn zero_audio_spatial_mix_cpu(
         frames: u64,
         master_gain: f32,
@@ -269,6 +280,42 @@ pub fn frame_warp(
     ZeroStatus::from_rc(rc)
 }
 
+/// Applies Z3-verified 9-tap neighborhood variance-clamped Temporal Anti-Aliasing (`taa_resolve`).
+#[allow(clippy::too_many_arguments)]
+pub fn taa_resolve(
+    height: usize,
+    width: usize,
+    alpha: f32,
+    curr_frame: &[f32],
+    history_frame: &[f32],
+    mv_x: &[f32],
+    mv_y: &[f32],
+    resolved_out: &mut [f32],
+) -> Result<(), ZeroStatus> {
+    let total = height * width;
+    if curr_frame.len() != total
+        || history_frame.len() != total
+        || mv_x.len() != total
+        || mv_y.len() != total
+        || resolved_out.len() != total
+    {
+        return Err(ZeroStatus::ShapeMismatch);
+    }
+    let rc = unsafe {
+        zero_taa_resolve_cpu(
+            height as u64,
+            width as u64,
+            alpha,
+            curr_frame.as_ptr(),
+            history_frame.as_ptr(),
+            mv_x.as_ptr(),
+            mv_y.as_ptr(),
+            resolved_out.as_mut_ptr(),
+        )
+    };
+    ZeroStatus::from_rc(rc)
+}
+
 /// Downmixes 4-channel console spatial audio (`[FRAMES, 4]`) into stereo PCM (`[FRAMES, 2]`)
 /// with a Z3-verified overflow-free soft-clipper.
 pub fn audio_spatial_mix(
@@ -344,6 +391,15 @@ pub const VERIFIED_KERNEL_CATALOG: &[VerifiedKernelBundle] = &[
         metal_msl31: include_str!("../generated/hdr_tonemap_pq.metal"),
         cuda_sm90: include_str!("../generated/hdr_tonemap_pq.sm90.cu"),
         rocm_hip_gfx942: include_str!("../generated/hdr_tonemap_pq.gfx942.hip"),
+    },
+    VerifiedKernelBundle {
+        name: "taa_resolve",
+        summary: "9-tap soft-AABB neighborhood-clamped Temporal Anti-Aliasing (FSR2/PSSR-style)",
+        abi_json: include_str!("../generated/taa_resolve.abi.json"),
+        vulkan_glsl450: include_str!("../generated/taa_resolve.comp"),
+        metal_msl31: include_str!("../generated/taa_resolve.metal"),
+        cuda_sm90: include_str!("../generated/taa_resolve.sm90.cu"),
+        rocm_hip_gfx942: include_str!("../generated/taa_resolve.gfx942.hip"),
     },
     VerifiedKernelBundle {
         name: "cas_sharpen",
@@ -439,8 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn test_taa_resolve_clamps_disocclusion_ghosting() {
+        let (h, w) = (16usize, 16usize);
+        let curr = AlignedBuffer::from_slice(&vec![0.25f32; h * w]);
+        // Stale bright history (1.0) should be clamped down to curr's [0.25, 0.25] neighborhood box!
+        let hist = AlignedBuffer::from_slice(&vec![1.0f32; h * w]);
+        let mv = AlignedBuffer::<f32>::zeroed(h * w);
+        let mut out = AlignedBuffer::<f32>::zeroed(h * w);
+        taa_resolve(h, w, 0.85, &curr, &hist, &mv, &mv, &mut out).expect("verified taa_resolve");
+        assert!((out[8 * w + 8] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
     fn test_embedded_multi_vendor_shader_catalog() {
-        assert_eq!(VERIFIED_KERNEL_CATALOG.len(), 5);
+        assert_eq!(VERIFIED_KERNEL_CATALOG.len(), 6);
         for b in VERIFIED_KERNEL_CATALOG {
             assert!(b.vulkan_glsl450.contains("#version 450"));
             assert!(b.metal_msl31.contains("kernel void"));

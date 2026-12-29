@@ -1,0 +1,60 @@
+# Console Temporal Anti-Aliasing & 9-Tap Neighborhood Variance-Box Resolve (`taa_resolve`)
+# Inspired by PS5 Pro PSSR / Xbox Series X|S FSR2 temporal accumulation:
+# - 3x3 + 5-tap cross soft AABB neighborhood clamping to eliminate disocclusion ghosting
+# - Velocity-adaptive history weight attenuation (`1 / (1 + 0.15 * |mv|^2)`)
+
+BX: const = 16
+BY: const = 16
+
+@kernel(grid=(ceildiv(W, BX), ceildiv(H, BY)), block=(BX, BY))
+def taa_resolve(
+    H: dim,
+    W: dim,
+    alpha: f32,
+    curr_frame: In[f32, H, W],
+    history_frame: In[f32, H, W],
+    mv_x: In[f32, H, W],
+    mv_y: In[f32, H, W],
+    resolved: Out[f32, H, W],
+):
+    requires(H >= 3 and W >= 3 and H <= 8192 and W <= 8192)
+    requires(isfinite(alpha) and alpha >= 0.0 and alpha <= 0.98)
+    requires(bounded(curr_frame, 1.0))
+    requires(bounded(history_frame, 1.0))
+    requires(bounded(mv_x, 32.0) and bounded(mv_y, 32.0))
+
+    x = bid(0) * BX + tid(0)
+    y = bid(1) * BY + tid(1)
+    if x < W and y < H:
+        c = min(max(curr_frame[y, x], 0.0), 1.0)
+        h_raw = min(max(history_frame[y, x], 0.0), 1.0)
+        if x > 0 and y > 0 and x + 1 < W and y + 1 < H:
+            n = min(max(curr_frame[y - 1, x], 0.0), 1.0)
+            s = min(max(curr_frame[y + 1, x], 0.0), 1.0)
+            w = min(max(curr_frame[y, x - 1], 0.0), 1.0)
+            e = min(max(curr_frame[y, x + 1], 0.0), 1.0)
+            nw = min(max(curr_frame[y - 1, x - 1], 0.0), 1.0)
+            ne = min(max(curr_frame[y - 1, x + 1], 0.0), 1.0)
+            sw = min(max(curr_frame[y + 1, x - 1], 0.0), 1.0)
+            se = min(max(curr_frame[y + 1, x + 1], 0.0), 1.0)
+
+            mn_cross = min(c, min(min(n, s), min(w, e)))
+            mx_cross = max(c, max(max(n, s), max(w, e)))
+            mn_diag = min(min(nw, ne), min(sw, se))
+            mx_diag = max(max(nw, ne), max(sw, se))
+            mn_box = min(mn_cross, mn_diag)
+            mx_box = max(mx_cross, mx_diag)
+
+            mn = 0.5 * (mn_cross + mn_box)
+            mx = 0.5 * (mx_cross + mx_box)
+            h_clamped = min(max(h_raw, mn), mx)
+
+            vx = mv_x[y, x]
+            vy = mv_y[y, x]
+            speed2 = max(vx * vx + vy * vy, 0.0)
+            eff_alpha = alpha / (1.0 + 0.15 * speed2)
+            blended = (1.0 - eff_alpha) * c + eff_alpha * h_clamped
+            resolved[y, x] = min(max(blended, 0.0), 1.0)
+        else:
+            b_alpha = 0.5 * alpha
+            resolved[y, x] = min(max((1.0 - b_alpha) * c + b_alpha * h_raw, 0.0), 1.0)

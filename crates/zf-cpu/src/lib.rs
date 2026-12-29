@@ -1,24 +1,26 @@
 //! `zf-cpu`: Clean-Room `x86_64` + `SSE2` User-Space Guest Execution Engine & Multi-Frame Console VM.
 //!
-//! Executes real unencrypted `x86_64` + `SSE2` (`XMM0..XMM15`) guest machine code inside `HleKernel`'s
-//! `W^X` virtual memory:
+//! Executes real unencrypted `x86_64` + `SSE2` (`XMM0..XMM15`, scalar & packed 4-lane SIMD) guest
+//! machine code inside `HleKernel`'s `W^X` virtual memory:
 //! - Enforces `PagePerms.exec` (`NX` bit) on every instruction fetch.
 //! - Traps Windows/Xbox Series GDK `PE32+` Import Address Table (`IAT`) indirect calls
 //!   (`CALL QWORD PTR [RIP + disp32]`) into `HleKernel::dispatch_import` via Microsoft x64 ABI.
 //! - Traps PlayStation Orbis/Prospero `ELF64` `SYSCALL` (`0F 05`) instructions into
-//!   `HleKernel` via System V FreeBSD AMD64 ABI.
+//!   `HleKernel` via System V FreeBSD AMD64 ABI (including sandboxed VFS `sys_open`/`sys_read`/`sys_close`).
 //! - Provides `ConsoleSession` for stateful multi-frame console execution (60 FPS persistent guest RAM,
-//!   Save State / Load State snapshots, and booting external `.exe` / `.elf` ROM files).
-//! - Includes clean-room `x86_64` + `SSE2` builders for both 2D and 3D controller-driven
-//!   Xbox Series GDK (`PE32+`) and PlayStation 5 Prospero (`ELF64`) interactive games.
+//!   portable `.zfsave` binary Save-State / Load-State serialization including TAA temporal history,
+//!   sandboxed `--game-dir` VFS mounting, and booting external `.exe` / `.elf` ROM files).
+//! - Includes clean-room `x86_64` + `SSE2` builders for both 2D and widescreen `160x96` `ZFTX`
+//!   perspective-textured 3D Xbox Series GDK (`PE32+`) and PlayStation 5 Prospero (`ELF64`) games.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use zf_abi::{CallingConvention, CanonicalCallFrame, GuestRegsX64};
 use zf_core::{ConsolePlatform, UnifiedPadState};
 use zf_gpu::{
     rasterize_3d_scene, Camera3D, ConsoleGpuCommand, DesktopRenderGraph, GpuPipelineError,
-    GuestFrameInputs, RenderedFrameOutput, Scene3DDesc, Vertex3D,
+    GuestFrameInputs, RenderHistorySnapshot, RenderedFrameOutput, Scene3DDesc, Vertex3D,
 };
 use zf_hle::{HleError, HleKernel, HleStateSnapshot, PagePerms};
 use zf_loader::{parse_executable, BinaryFormat, LoadedImage, LoaderError};
@@ -27,7 +29,9 @@ use zf_zero_kernels::{encode_morton_sw4kb, AlignedBuffer};
 
 pub const HLE_THUNK_BASE_VA: u64 = 0x0000_7FFF_0000_0000;
 pub const RETURN_SENTINEL_VA: u64 = 0x0000_7FFE_DEAD_0000;
-pub const ZF3D_SCENE_MAGIC: u32 = 0x3344_465A; // "ZF3D"
+pub const ZF3D_SCENE_MAGIC: u32 = 0x3344_465A; // "ZF3D" (24-byte solid Vertex3D)
+pub const ZFTX_SCENE_MAGIC: u32 = 0x5854_465A; // "ZFTX" (36-byte UV-textured Vertex3D)
+pub const ZFSAVE_MAGIC: &[u8; 8] = b"ZFSAVE04";
 
 const RFLAGS_CF: u64 = 1 << 0;
 const RFLAGS_ZF: u64 = 1 << 6;
@@ -70,6 +74,7 @@ pub struct GuestExecutionReport {
     pub entry_point_va: u64,
     pub instructions_executed: u64,
     pub hle_calls_dispatched: u64,
+    pub vfs_ops_count: u64,
     pub exit_rax: u64,
     pub guest_framebuffer_va: u64,
     pub player_pos: (u32, u32),
@@ -460,6 +465,21 @@ impl GuestCpuX64 {
         }
     }
 
+    fn read_xmm_or_m128(&self, hle: &HleKernel, target: ModRmTarget) -> Result<[f32; 4], CpuTrap> {
+        match target {
+            ModRmTarget::Reg(rm) => Ok(self.xmm[(rm & 0x0F) as usize]),
+            ModRmTarget::Mem(addr) => {
+                let b = hle.memory.read_bytes(addr, 16)?;
+                Ok([
+                    read_f32_le(b, 0),
+                    read_f32_le(b, 4),
+                    read_f32_le(b, 8),
+                    read_f32_le(b, 12),
+                ])
+            }
+        }
+    }
+
     fn step_one(&mut self, hle: &mut HleKernel, rip: u64, bytes: &[u8]) -> Result<(), CpuTrap> {
         let mut pos = 0usize;
         let mut rep_f3 = false;
@@ -489,11 +509,36 @@ impl GuestCpuX64 {
             0x90 => {
                 self.regs.rip = rip + (pos as u64);
             }
+            0x98 => {
+                // CDQE (REX.W) or CWDE
+                if rex_w {
+                    self.regs.rax = ((self.regs.rax as u32) as i32 as i64) as u64;
+                } else {
+                    self.regs.rax = ((self.regs.rax as u16) as i16 as i32 as u32) as u64;
+                }
+                self.regs.rip = rip + (pos as u64);
+            }
+            0x99 => {
+                // CQO (REX.W) or CDQ
+                if rex_w {
+                    self.regs.rdx = if (self.regs.rax as i64) < 0 {
+                        u64::MAX
+                    } else {
+                        0
+                    };
+                } else {
+                    self.regs.rdx = if ((self.regs.rax as u32) as i32) < 0 {
+                        0xFFFF_FFFF
+                    } else {
+                        0
+                    };
+                }
+                self.regs.rip = rip + (pos as u64);
+            }
             0xC3 => {
                 self.regs.rip = self.pop_u64(hle)?;
             }
             0xC9 => {
-                // LEAVE: mov rsp, rbp; pop rbp
                 self.regs.rsp = self.regs.rbp;
                 let bp = self.pop_u64(hle)?;
                 self.regs.rbp = bp;
@@ -510,6 +555,17 @@ impl GuestCpuX64 {
                 let val = self.pop_u64(hle)?;
                 self.set_reg(reg, val);
                 self.regs.rip = rip + (pos as u64);
+            }
+            0x68 => {
+                let s = &bytes[pos..pos + 4];
+                let imm = (i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as i64) as u64;
+                self.regs.rip = rip + (pos as u64) + 4;
+                self.push_u64(hle, imm)?;
+            }
+            0x6A => {
+                let imm = ((bytes[pos] as i8) as i64) as u64;
+                self.regs.rip = rip + (pos as u64) + 1;
+                self.push_u64(hle, imm)?;
             }
             0xB8..=0xBF => {
                 let reg = (op - 0xB8) | rex_b;
@@ -560,7 +616,6 @@ impl GuestCpuX64 {
                 }
             }
             0x85 => {
-                // TEST r/m, r
                 let modrm = bytes[pos];
                 let reg = ((modrm >> 3) & 7) | rex_r;
                 let (target, consumed) = self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
@@ -742,21 +797,22 @@ impl GuestCpuX64 {
                     }
                 };
                 let b = if rex_w { imm } else { imm & 0xFFFF_FFFF };
-                let write_back = |cpu: &mut Self, hle_m: &mut HleKernel, val: u64| -> Result<(), CpuTrap> {
-                    match target {
-                        ModRmTarget::Reg(rm) => {
-                            cpu.set_reg(rm, if rex_w { val } else { val & 0xFFFF_FFFF });
-                        }
-                        ModRmTarget::Mem(addr) => {
-                            if rex_w {
-                                hle_m.memory.write_bytes(addr, &val.to_le_bytes())?;
-                            } else {
-                                hle_m.memory.write_bytes(addr, &(val as u32).to_le_bytes())?;
+                let write_back =
+                    |cpu: &mut Self, hle_m: &mut HleKernel, val: u64| -> Result<(), CpuTrap> {
+                        match target {
+                            ModRmTarget::Reg(rm) => {
+                                cpu.set_reg(rm, if rex_w { val } else { val & 0xFFFF_FFFF });
+                            }
+                            ModRmTarget::Mem(addr) => {
+                                if rex_w {
+                                    hle_m.memory.write_bytes(addr, &val.to_le_bytes())?;
+                                } else {
+                                    hle_m.memory.write_bytes(addr, &(val as u32).to_le_bytes())?;
+                                }
                             }
                         }
-                    }
-                    Ok(())
-                };
+                        Ok(())
+                    };
                 match subop {
                     0 => {
                         let r = a.wrapping_add(b);
@@ -825,6 +881,55 @@ impl GuestCpuX64 {
                 };
                 self.set_reg(rm, if rex_w { r } else { r & 0xFFFF_FFFF });
                 self.update_flags_logic(r);
+            }
+            0xF7 => {
+                // NOT (/2), NEG (/3), MUL (/4)
+                let modrm = bytes[pos];
+                let subop = (modrm >> 3) & 7;
+                let (ModRmTarget::Reg(rm), consumed) =
+                    self.decode_modrm(rip, bytes, pos, rex_x, rex_b)
+                else {
+                    return Err(CpuTrap::UnsupportedOpcode {
+                        rip,
+                        byte0: op,
+                        byte1: modrm,
+                    });
+                };
+                self.regs.rip = rip + (pos as u64) + (consumed as u64);
+                let a = if rex_w {
+                    self.get_reg(rm)
+                } else {
+                    self.get_reg(rm) & 0xFFFF_FFFF
+                };
+                match subop {
+                    2 => {
+                        let r = !a;
+                        self.set_reg(rm, if rex_w { r } else { r & 0xFFFF_FFFF });
+                    }
+                    3 => {
+                        let r = 0u64.wrapping_sub(a);
+                        self.set_reg(rm, if rex_w { r } else { r & 0xFFFF_FFFF });
+                        self.update_flags_sub(0, a, r);
+                    }
+                    4 => {
+                        if rex_w {
+                            let full = (self.regs.rax as u128) * (a as u128);
+                            self.regs.rax = full as u64;
+                            self.regs.rdx = (full >> 64) as u64;
+                        } else {
+                            let full = (self.regs.rax & 0xFFFF_FFFF) * a;
+                            self.regs.rax = full & 0xFFFF_FFFF;
+                            self.regs.rdx = (full >> 32) & 0xFFFF_FFFF;
+                        }
+                    }
+                    _ => {
+                        return Err(CpuTrap::UnsupportedOpcode {
+                            rip,
+                            byte0: op,
+                            byte1: modrm,
+                        })
+                    }
+                }
             }
             0x70..=0x7F => {
                 let disp = (bytes[pos] as i8) as i64;
@@ -925,6 +1030,36 @@ impl GuestCpuX64 {
                         self.regs.rip = next_rip;
                         self.dispatch_syscall(hle)?;
                     }
+                    0x10 | 0x28 if !rep_f3 => {
+                        // MOVUPS (10) / MOVAPS (28) xmm_reg, xmm_rm/m128
+                        let modrm = bytes[pos];
+                        let dst = (((modrm >> 3) & 7) | rex_r) as usize;
+                        let (target, consumed) =
+                            self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
+                        self.regs.rip = rip + (pos as u64) + (consumed as u64);
+                        self.xmm[dst] = self.read_xmm_or_m128(hle, target)?;
+                    }
+                    0x11 | 0x29 if !rep_f3 => {
+                        // MOVUPS (11) / MOVAPS (29) xmm_rm/m128, xmm_reg
+                        let modrm = bytes[pos];
+                        let src = (((modrm >> 3) & 7) | rex_r) as usize;
+                        let (target, consumed) =
+                            self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
+                        self.regs.rip = rip + (pos as u64) + (consumed as u64);
+                        let vec4 = self.xmm[src];
+                        match target {
+                            ModRmTarget::Reg(rm) => {
+                                self.xmm[(rm & 0x0F) as usize] = vec4;
+                            }
+                            ModRmTarget::Mem(addr) => {
+                                let mut raw = [0u8; 16];
+                                for (i, lane) in vec4.iter().enumerate() {
+                                    raw[i * 4..i * 4 + 4].copy_from_slice(&lane.to_le_bytes());
+                                }
+                                hle.memory.write_bytes(addr, &raw)?;
+                            }
+                        }
+                    }
                     0x10 if rep_f3 => {
                         // MOVSS xmm_reg, xmm_rm/m32
                         let modrm = bytes[pos];
@@ -938,7 +1073,8 @@ impl GuestCpuX64 {
                             }
                             ModRmTarget::Mem(addr) => {
                                 let b = hle.memory.read_bytes(addr, 4)?;
-                                self.xmm[dst] = [f32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0.0, 0.0, 0.0];
+                                self.xmm[dst] =
+                                    [f32::from_le_bytes([b[0], b[1], b[2], b[3]]), 0.0, 0.0, 0.0];
                             }
                         }
                     }
@@ -960,7 +1096,6 @@ impl GuestCpuX64 {
                         }
                     }
                     0x2A if rep_f3 => {
-                        // CVTSI2SS xmm_reg, r/m32 (or r/m64)
                         let modrm = bytes[pos];
                         let dst = (((modrm >> 3) & 7) | rex_r) as usize;
                         let (target, consumed) =
@@ -990,7 +1125,6 @@ impl GuestCpuX64 {
                         self.xmm[dst][0] = f;
                     }
                     0x2C if rep_f3 => {
-                        // CVTTSS2SI r32/r64, xmm/m32
                         let modrm = bytes[pos];
                         let dst = ((modrm >> 3) & 7) | rex_r;
                         let (target, consumed) =
@@ -1005,7 +1139,6 @@ impl GuestCpuX64 {
                         self.set_reg(dst, iv);
                     }
                     0x2E if !rep_f3 => {
-                        // UCOMISS xmm_reg, xmm_rm/m32
                         let modrm = bytes[pos];
                         let lhs_reg = (((modrm >> 3) & 7) | rex_r) as usize;
                         let (target, consumed) =
@@ -1013,7 +1146,8 @@ impl GuestCpuX64 {
                         self.regs.rip = rip + (pos as u64) + (consumed as u64);
                         let a = self.xmm[lhs_reg][0];
                         let b = self.read_xmm_or_m32(hle, target)?;
-                        let mut f = self.regs.rflags & !(RFLAGS_CF | RFLAGS_ZF | RFLAGS_SF | RFLAGS_OF);
+                        let mut f =
+                            self.regs.rflags & !(RFLAGS_CF | RFLAGS_ZF | RFLAGS_SF | RFLAGS_OF);
                         if a.is_nan() || b.is_nan() {
                             f |= RFLAGS_ZF | RFLAGS_CF;
                         } else if a < b {
@@ -1023,27 +1157,35 @@ impl GuestCpuX64 {
                         }
                         self.regs.rflags = f;
                     }
-                    0x57 if !rep_f3 => {
-                        // XORPS xmm_reg, xmm_rm
+                    0x51 => {
+                        // SQRTSS (rep_f3) / SQRTPS (!rep_f3)
                         let modrm = bytes[pos];
                         let dst = (((modrm >> 3) & 7) | rex_r) as usize;
-                        let (ModRmTarget::Reg(rm), consumed) =
-                            self.decode_modrm(rip, bytes, pos, rex_x, rex_b)
-                        else {
-                            return Err(CpuTrap::UnsupportedOpcode {
-                                rip,
-                                byte0: op,
-                                byte1: op2,
-                            });
-                        };
+                        let (target, consumed) =
+                            self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
                         self.regs.rip = rip + (pos as u64) + (consumed as u64);
-                        let src_vec = self.xmm[(rm & 0x0F) as usize];
+                        if rep_f3 {
+                            self.xmm[dst][0] = self.read_xmm_or_m32(hle, target)?.sqrt();
+                        } else {
+                            let v = self.read_xmm_or_m128(hle, target)?;
+                            self.xmm[dst] = [v[0].sqrt(), v[1].sqrt(), v[2].sqrt(), v[3].sqrt()];
+                        }
+                    }
+                    0x57 if !rep_f3 => {
+                        let modrm = bytes[pos];
+                        let dst = (((modrm >> 3) & 7) | rex_r) as usize;
+                        let src_vec = {
+                            let (target, consumed) =
+                                self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
+                            self.regs.rip = rip + (pos as u64) + (consumed as u64);
+                            self.read_xmm_or_m128(hle, target)?
+                        };
                         for (d, s) in self.xmm[dst].iter_mut().zip(src_vec.iter()) {
                             *d = f32::from_bits(d.to_bits() ^ s.to_bits());
                         }
                     }
-                    0x58 | 0x59 | 0x5C | 0x5E if rep_f3 => {
-                        // ADDSS (58), MULSS (59), SUBSS (5C), DIVSS (5E)
+                    0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F if rep_f3 => {
+                        // ADDSS (58), MULSS (59), SUBSS (5C), MINSS (5D), DIVSS (5E), MAXSS (5F)
                         let modrm = bytes[pos];
                         let dst = (((modrm >> 3) & 7) | rex_r) as usize;
                         let (target, consumed) =
@@ -1055,11 +1197,31 @@ impl GuestCpuX64 {
                             0x58 => lhs + rhs,
                             0x59 => lhs * rhs,
                             0x5C => lhs - rhs,
-                            _ => lhs / rhs,
+                            0x5D => lhs.min(rhs),
+                            0x5E => lhs / rhs,
+                            _ => lhs.max(rhs),
                         };
                     }
+                    0x58 | 0x59 | 0x5C | 0x5D | 0x5E | 0x5F if !rep_f3 => {
+                        // Packed 4-lane SIMD: ADDPS (58), MULPS (59), SUBPS (5C), MINPS (5D), DIVPS (5E), MAXPS (5F)
+                        let modrm = bytes[pos];
+                        let dst = (((modrm >> 3) & 7) | rex_r) as usize;
+                        let (target, consumed) =
+                            self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
+                        self.regs.rip = rip + (pos as u64) + (consumed as u64);
+                        let rhs = self.read_xmm_or_m128(hle, target)?;
+                        for (lane, &r) in self.xmm[dst].iter_mut().zip(rhs.iter()) {
+                            *lane = match op2 {
+                                0x58 => *lane + r,
+                                0x59 => *lane * r,
+                                0x5C => *lane - r,
+                                0x5D => (*lane).min(r),
+                                0x5E => *lane / r,
+                                _ => (*lane).max(r),
+                            };
+                        }
+                    }
                     0x40..=0x4F => {
-                        // CMOVcc r, r/m
                         let modrm = bytes[pos];
                         let dst = ((modrm >> 3) & 7) | rex_r;
                         let (target, consumed) =
@@ -1070,7 +1232,9 @@ impl GuestCpuX64 {
                             ModRmTarget::Mem(addr) => {
                                 if rex_w {
                                     let b = hle.memory.read_bytes(addr, 8)?;
-                                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                                    u64::from_le_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])
                                 } else {
                                     let b = hle.memory.read_bytes(addr, 4)?;
                                     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
@@ -1092,7 +1256,6 @@ impl GuestCpuX64 {
                         };
                     }
                     0x90..=0x9F => {
-                        // SETcc r/m8
                         let (target, consumed) =
                             self.decode_modrm(rip, bytes, pos, rex_x, rex_b);
                         self.regs.rip = rip + (pos as u64) + (consumed as u64);
@@ -1118,7 +1281,9 @@ impl GuestCpuX64 {
                             ModRmTarget::Mem(addr) => {
                                 if rex_w {
                                     let b = hle.memory.read_bytes(addr, 8)?;
-                                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                                    u64::from_le_bytes([
+                                        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                                    ])
                                 } else {
                                     let b = hle.memory.read_bytes(addr, 4)?;
                                     (i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64) as u64
@@ -1230,18 +1395,129 @@ enum ModRmTarget {
     Mem(u64),
 }
 
-/// Complete Save-State snapshot of a running `ConsoleSession` (RAM + OS + XMM + frame counter).
+/// Complete Save-State snapshot of a running `ConsoleSession` (RAM + OS/VFS + XMM + TAA history).
 #[derive(Debug, Clone)]
 pub struct ConsoleStateSnapshot {
     pub hle: HleStateSnapshot,
     pub xmm: [[f32; 4]; 16],
     pub frame_number: u64,
+    pub render_history: RenderHistorySnapshot,
+}
+
+impl ConsoleStateSnapshot {
+    /// Serializes the full VM snapshot (guest RAM, W^X permissions, VFS handles, SSE2 XMM0..15,
+    /// and TAA temporal history planes) into a portable `.zfsave` binary file.
+    pub fn to_zfsave_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(131_072);
+        out.extend_from_slice(ZFSAVE_MAGIC);
+        out.extend_from_slice(&self.frame_number.to_le_bytes());
+        for reg in &self.xmm {
+            for lane in reg {
+                out.extend_from_slice(&lane.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.render_history.presented_frames.to_le_bytes());
+        match &self.render_history.history {
+            None => out.push(0),
+            Some((w, h, planes)) => {
+                out.push(1);
+                out.extend_from_slice(&(*w as u32).to_le_bytes());
+                out.extend_from_slice(&(*h as u32).to_le_bytes());
+                for p in planes {
+                    out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                    for &v in p {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.hle.encode_into(&mut out);
+        out
+    }
+
+    /// Restores a `ConsoleStateSnapshot` from a `.zfsave` binary buffer with strict bounds checks.
+    pub fn from_zfsave_bytes(raw: &[u8]) -> Result<Self, &'static str> {
+        if raw.len() < 8 + 8 + 256 + 9 || &raw[..8] != ZFSAVE_MAGIC {
+            return Err("invalid or unsupported .zfsave header magic");
+        }
+        let mut cur = &raw[8..];
+        let frame_number = take_u64_le(&mut cur)?;
+        let mut xmm = [[0.0f32; 4]; 16];
+        for reg in &mut xmm {
+            for lane in reg {
+                *lane = f32::from_bits(take_u32_le(&mut cur)?);
+            }
+        }
+        let presented_frames = take_u64_le(&mut cur)?;
+        if cur.is_empty() {
+            return Err("truncated .zfsave render history tag");
+        }
+        let has_hist = cur[0];
+        cur = &cur[1..];
+        let history = if has_hist == 0 {
+            None
+        } else {
+            let w = take_u32_le(&mut cur)? as usize;
+            let h = take_u32_le(&mut cur)? as usize;
+            let expected = w.checked_mul(h).ok_or("corrupt .zfsave history dimensions")?;
+            if expected > 4_194_304 {
+                return Err(".zfsave TAA history exceeds 4M pixel safety bound");
+            }
+            let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+            for p in &mut planes {
+                let len = take_u32_le(&mut cur)? as usize;
+                if len != expected || cur.len() < len * 4 {
+                    return Err("corrupt .zfsave TAA plane length");
+                }
+                let mut buf = Vec::with_capacity(len);
+                for _ in 0..len {
+                    buf.push(f32::from_bits(take_u32_le(&mut cur)?));
+                }
+                *p = buf;
+            }
+            Some((w, h, planes))
+        };
+        let hle = HleStateSnapshot::decode_from(&mut cur)?;
+        if !cur.is_empty() {
+            return Err("unexpected trailing bytes in .zfsave payload");
+        }
+        Ok(Self {
+            hle,
+            xmm,
+            frame_number,
+            render_history: RenderHistorySnapshot {
+                presented_frames,
+                history,
+            },
+        })
+    }
+}
+
+fn take_u32_le(cur: &mut &[u8]) -> Result<u32, &'static str> {
+    if cur.len() < 4 {
+        return Err("truncated .zfsave u32");
+    }
+    let v = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+    *cur = &cur[4..];
+    Ok(v)
+}
+
+fn take_u64_le(cur: &mut &[u8]) -> Result<u64, &'static str> {
+    if cur.len() < 8 {
+        return Err("truncated .zfsave u64");
+    }
+    let v = u64::from_le_bytes([
+        cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+    ]);
+    *cur = &cur[8..];
+    Ok(v)
 }
 
 /// Persistent multi-frame Console Emulator Virtual Machine capable of running both built-in
 /// and user-loaded `.exe` (Xbox Series GDK `PE32+`) and `.elf` (PS4 `Orbis` / PS5 `Prospero`) ROMs.
 pub struct ConsoleSession {
     raw_rom: Vec<u8>,
+    title_root: PathBuf,
     pub image: LoadedImage,
     pub hle: HleKernel,
     pub cpu: GuestCpuX64,
@@ -1253,14 +1529,25 @@ pub struct ConsoleSession {
 
 impl ConsoleSession {
     pub fn from_rom_bytes(raw_rom: Vec<u8>) -> Result<Self, CpuTrap> {
+        Self::from_rom_bytes_with_root(raw_rom, ".")
+    }
+
+    pub fn from_rom_bytes_with_root(
+        raw_rom: Vec<u8>,
+        title_root: impl Into<PathBuf>,
+    ) -> Result<Self, CpuTrap> {
+        let root = title_root.into();
         let preview = parse_executable(&raw_rom)?;
-        let mut hle = HleKernel::new(preview.platform, ".");
+        let mut hle = HleKernel::new(preview.platform, root.clone());
         let mut cpu = GuestCpuX64::new();
         let (image, stack_top) = cpu.load_and_prepare(&mut hle, &raw_rom)?;
-        let persist_va = hle.memory.alloc(65536, PagePerms::RW, "persistent_game_ram")?;
+        let persist_va = hle
+            .memory
+            .alloc(65536, PagePerms::RW, "persistent_game_ram")?;
         let render_graph = DesktopRenderGraph::new(image.platform);
         Ok(Self {
             raw_rom,
+            title_root: root,
             image,
             hle,
             cpu,
@@ -1272,7 +1559,7 @@ impl ConsoleSession {
     }
 
     pub fn reset(&mut self) -> Result<(), CpuTrap> {
-        let fresh = Self::from_rom_bytes(self.raw_rom.clone())?;
+        let fresh = Self::from_rom_bytes_with_root(self.raw_rom.clone(), self.title_root.clone())?;
         *self = fresh;
         Ok(())
     }
@@ -1282,6 +1569,7 @@ impl ConsoleSession {
             hle: self.hle.snapshot(),
             xmm: self.cpu.xmm,
             frame_number: self.frame_number,
+            render_history: self.render_graph.snapshot_history(),
         }
     }
 
@@ -1289,15 +1577,27 @@ impl ConsoleSession {
         self.hle.restore(&snap.hle);
         self.cpu.xmm = snap.xmm;
         self.frame_number = snap.frame_number;
-        self.render_graph.presented_frames = snap.frame_number;
+        self.render_graph.restore_history(&snap.render_history);
     }
 
-    /// Executes one full console frame inside the persistent `W^X` guest address space.
+    /// Executes one full console frame with default `taa_alpha = 0.72` temporal anti-aliasing.
     pub fn step_frame(
         &mut self,
         pad: UnifiedPadState,
         exposure: f32,
         warp_dt: f32,
+        sharpness: f32,
+    ) -> Result<(GuestExecutionReport, RenderedFrameOutput), CpuTrap> {
+        self.step_frame_with_options(pad, exposure, warp_dt, 0.72, sharpness)
+    }
+
+    /// Executes one full console frame inside the persistent `W^X` guest address space with explicit TAA blend weight.
+    pub fn step_frame_with_options(
+        &mut self,
+        pad: UnifiedPadState,
+        exposure: f32,
+        warp_dt: f32,
+        taa_alpha: f32,
         sharpness: f32,
     ) -> Result<(GuestExecutionReport, RenderedFrameOutput), CpuTrap> {
         self.hle.pad = pad;
@@ -1321,6 +1621,7 @@ impl ConsoleSession {
                 frame_number: self.frame_number,
                 exposure,
                 warp_dt,
+                taa_alpha,
                 sharpness,
             },
         )
@@ -1333,6 +1634,7 @@ struct FrameRenderParams {
     frame_number: u64,
     exposure: f32,
     warp_dt: f32,
+    taa_alpha: f32,
     sharpness: f32,
 }
 
@@ -1428,9 +1730,11 @@ fn render_submitted_guest_frame(
             }
             let head = hle.memory.read_bytes(va, 64)?;
             let magic = read_u32_le(head, 0);
-            if magic != ZF3D_SCENE_MAGIC {
-                return Err(CpuTrap::Malformed3DSceneHeader(magic));
-            }
+            let stride = match magic {
+                ZF3D_SCENE_MAGIC => 24usize,
+                ZFTX_SCENE_MAGIC => 36usize,
+                other => return Err(CpuTrap::Malformed3DSceneHeader(other)),
+            };
             let v_count = (read_u32_le(head, 4) as usize).min(2048);
             let t_count = (read_u32_le(head, 8) as usize).min(4096);
             let flags = read_u32_le(head, 12);
@@ -1458,25 +1762,30 @@ fn render_submitted_guest_frame(
             };
             let score = read_u32_le(head, 60);
 
-            let vb_bytes = hle.memory.read_bytes(va + 64, v_count * 24)?;
+            let vb_bytes = hle.memory.read_bytes(va + 64, v_count * stride)?;
             let mut vertices = Vec::with_capacity(v_count);
             for i in 0..v_count {
-                let o = i * 24;
-                vertices.push(Vertex3D {
-                    pos: [
-                        read_f32_le(vb_bytes, o),
-                        read_f32_le(vb_bytes, o + 4),
-                        read_f32_le(vb_bytes, o + 8),
-                    ],
-                    color_hdr: [
-                        read_f32_le(vb_bytes, o + 12),
-                        read_f32_le(vb_bytes, o + 16),
-                        read_f32_le(vb_bytes, o + 20),
-                    ],
-                });
+                let o = i * stride;
+                let pos = [
+                    read_f32_le(vb_bytes, o),
+                    read_f32_le(vb_bytes, o + 4),
+                    read_f32_le(vb_bytes, o + 8),
+                ];
+                let color_hdr = [
+                    read_f32_le(vb_bytes, o + 12),
+                    read_f32_le(vb_bytes, o + 16),
+                    read_f32_le(vb_bytes, o + 20),
+                ];
+                if stride == 36 {
+                    let uv = [read_f32_le(vb_bytes, o + 24), read_f32_le(vb_bytes, o + 28)];
+                    let tex_id = read_u32_le(vb_bytes, o + 32);
+                    vertices.push(Vertex3D::textured(pos, color_hdr, uv, tex_id));
+                } else {
+                    vertices.push(Vertex3D::solid(pos, color_hdr));
+                }
             }
 
-            let ib_va = va + 64 + (v_count * 24) as u64;
+            let ib_va = va + 64 + (v_count * stride) as u64;
             let ib_bytes = hle.memory.read_bytes(ib_va, t_count * 12)?;
             let mut triangles = Vec::with_capacity(t_count);
             for i in 0..t_count {
@@ -1522,8 +1831,10 @@ fn render_submitted_guest_frame(
                 audio_chord_gain: if boost { 1.0 } else { 0.65 },
             };
             let (inp, tris_drawn) = rasterize_3d_scene(&desc, 512);
-            let hud_px = ((cam.eye[0] * 10.0 + (width as f32) * 0.5).clamp(0.0, width as f32)) as u32;
-            let hud_py = (((height as f32) * 0.5 - cam.eye[1] * 8.0).clamp(0.0, height as f32)) as u32;
+            let hud_px =
+                ((cam.eye[0] * 12.0 + (width as f32) * 0.5).clamp(0.0, width as f32)) as u32;
+            let hud_py =
+                (((height as f32) * 0.5 - cam.eye[1] * 9.0).clamp(0.0, height as f32)) as u32;
             (inp, va, (hud_px, hud_py), tris_drawn, score, freq)
         }
     };
@@ -1544,6 +1855,9 @@ fn render_submitted_guest_frame(
         ConsoleGpuCommand::AsyncFrameWarp {
             dt: params.warp_dt.clamp(0.0, 1.0),
         },
+        ConsoleGpuCommand::TemporalAntiAlias {
+            alpha: params.taa_alpha.clamp(0.0, 0.98),
+        },
         ConsoleGpuCommand::ContrastAdaptiveSharpen {
             sharpness: params.sharpness.clamp(0.0, 1.0),
         },
@@ -1560,6 +1874,7 @@ fn render_submitted_guest_frame(
         entry_point_va: img.entry_point_va,
         instructions_executed: cpu.instructions_executed,
         hle_calls_dispatched: cpu.hle_calls_dispatched,
+        vfs_ops_count: hle.vfs_ops_count,
         exit_rax: params.exit_rax,
         guest_framebuffer_va: fb_va,
         player_pos,
@@ -1587,33 +1902,20 @@ fn emit_mov_mem_rbx_f32(code: &mut Vec<u8>, disp: i32, val: f32) {
     emit_mov_mem_rbx_u32(code, disp, val.to_bits());
 }
 
-/// Emits shared `x86_64` + `SSE2` (`XMM0..XMM5`) 3D flight physics & dynamic 3D vertex/index buffer
-/// generation into `code`!
-///
-/// Register contract on entry to this block:
-/// - `r12` = persistent 64 KiB guest state base VA
-/// - `[rsp + pad_off]` = 20-byte controller state (`buttons: u32, lx: i32, ly: i32, rx: i32, ry: i32`)
-/// - `is_xbox` themes the 3D starfighter & portal gate HDR radiance colors.
+fn emit_write_ascii_at_rbx(code: &mut Vec<u8>, base_disp: i32, text_nul: &[u8]) {
+    let mut off = 0usize;
+    while off < text_nul.len() {
+        let mut word = [0u8; 4];
+        let take = (text_nul.len() - off).min(4);
+        word[..take].copy_from_slice(&text_nul[off..off + take]);
+        emit_mov_mem_rbx_u32(code, base_disp + (off as i32), u32::from_le_bytes(word));
+        off += 4;
+    }
+}
+
+/// Emits shared `x86_64` + `SSE2` (`XMM0..XMM5`) 3D flight physics & dynamic `ZFTX` UV-textured
+/// 3D vertex/index buffer generation (including a near-plane straddling Runway Deck quad!) into `code`.
 fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: bool) {
-    // Persistent layout at [r12] (we copy r12 -> rbx for compact [rbx+disp] ModRM encoding):
-    //   [0x00] init_magic (0x5A46_494E "ZFIN")
-    //   [0x04] frame_count: u32
-    //   [0x08] ship_x: f32
-    //   [0x0C] ship_y: f32
-    //   [0x10] ship_z: f32
-    //   [0x14] cam_yaw: f32
-    //   [0x18] cam_pitch: f32
-    //   [0x1C] cam_roll: f32
-    //   [0x20] score: u32
-    //   [0x40..0x60] constants table (populated once on init):
-    //     [0x40] scale_stick = 0.00042f32
-    //     [0x44] base_speed  = 0.34f32
-    //     [0x48] boost_speed = 0.72f32
-    //     [0x4C] ship_z_off  = 3.40f32
-    //     [0x50] cam_z_back  = -3.80f32
-    //     [0x54] roll_scale  = -0.00045f32
-    //     [0x58] yaw_scale   = 0.00028f32
-    //     [0x5C] neg_ly_scale= -0.00032f32
     code.extend_from_slice(&[0x4C, 0x89, 0xE3]); // mov rbx, r12
 
     // Check [rbx + 0x00] == 0x5A46_494E ("ZFIN")
@@ -1621,7 +1923,7 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
     code.extend_from_slice(&[0x81, 0xF8]); // cmp eax, 0x5A46494E
     code.extend_from_slice(&0x5A46_494Eu32.to_le_bytes());
     let j_already_init = code.len();
-    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // je +rel32 (patched below)
+    code.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // je +rel32
 
     emit_mov_mem_rbx_u32(code, 0x00, 0x5A46_494E);
     emit_mov_mem_rbx_u32(code, 0x04, 0);
@@ -1649,82 +1951,75 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
     // Increment frame_count: inc dword ptr [rbx + 0x04]
     code.extend_from_slice(&[0xFF, 0x43, 0x04]);
 
-    // Save previous camera pose into ZF3D header [rbx + 0x200 + 0x28..0x3C] BEFORE updating physics!
-    // prev_cam_x = ship_x, prev_cam_y = ship_y + 0.55, prev_cam_z = ship_z - 3.60
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]); // movss xmm0, [rbx+0x08] (ship_x)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x28, 0x02, 0x00, 0x00]); // movss [rbx+0x228], xmm0
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x0C]); // movss xmm0, [rbx+0x0C] (ship_y)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x2C, 0x02, 0x00, 0x00]); // movss [rbx+0x22C], xmm0
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x10]); // movss xmm0, [rbx+0x10] (ship_z)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x50]); // addss xmm0, [rbx+0x50] (-3.60)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x30, 0x02, 0x00, 0x00]); // movss [rbx+0x230], xmm0
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x14]); // movss xmm0, [rbx+0x14] (yaw)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x34, 0x02, 0x00, 0x00]); // movss [rbx+0x234], xmm0
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x18]); // movss xmm0, [rbx+0x18] (pitch)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x38, 0x02, 0x00, 0x00]); // movss [rbx+0x238], xmm0
+    // Save previous camera pose into ZFTX header [rbx + 0x200 + 0x28..0x3C] BEFORE updating physics!
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]); // movss xmm0, [rbx+0x08]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x28, 0x02, 0x00, 0x00]); // prev_cam_x
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x0C]); // movss xmm0, [rbx+0x0C]
+    emit_mov_mem_rbx_f32(code, 0x38, 0.55);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x38]); // addss xmm0, 0.55
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x2C, 0x02, 0x00, 0x00]); // prev_cam_y
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x10]); // movss xmm0, [rbx+0x10]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x50]); // addss xmm0, -3.60
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x30, 0x02, 0x00, 0x00]); // prev_cam_z
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x14]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x34, 0x02, 0x00, 0x00]); // prev_yaw
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x18]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x38, 0x02, 0x00, 0x00]); // prev_pitch
 
-    // Read controller packet from [rsp + pad_off]:
-    //   r13d = buttons_mask ([rsp + pad_off])
-    //   eax  = lx           ([rsp + pad_off + 4])
-    //   ecx  = ly           ([rsp + pad_off + 8])
+    // Read controller packet from [rsp + pad_off]
     code.extend_from_slice(&[0x44, 0x8B, 0x6C, 0x24, pad_off]); // mov r13d, [rsp+pad_off]
     code.extend_from_slice(&[0x8B, 0x44, 0x24, pad_off + 4]); // mov eax, [rsp+pad_off+4]
     code.extend_from_slice(&[0x8B, 0x4C, 0x24, pad_off + 8]); // mov ecx, [rsp+pad_off+8]
 
-    // SSE2 Physics Integration!
-    // xmm1 = float(lx), xmm2 = float(ly)
+    // SSE2 Physics Integration
     code.extend_from_slice(&[0xF3, 0x0F, 0x2A, 0xC8]); // cvtsi2ss xmm1, eax
     code.extend_from_slice(&[0xF3, 0x0F, 0x2A, 0xD1]); // cvtsi2ss xmm2, ecx
 
-    // ship_x += lx * scale_stick ([rbx+0x40])
     code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC1]); // movss xmm0, xmm1
     code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x40]); // mulss xmm0, [rbx+0x40]
     code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x08]); // addss xmm0, [rbx+0x08]
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x08]); // movss [rbx+0x08], xmm0
 
-    // ship_y += ly * neg_ly_scale ([rbx+0x5C])
     code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC2]); // movss xmm0, xmm2
     code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x5C]); // mulss xmm0, [rbx+0x5C]
     code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x0C]); // addss xmm0, [rbx+0x0C]
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x0C]); // movss [rbx+0x0C], xmm0
 
-    // cam_roll = lx * roll_scale ([rbx+0x54]), cam_yaw = lx * yaw_scale ([rbx+0x58])
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC1]); // movss xmm0, xmm1
-    code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x54]); // mulss xmm0, [rbx+0x54]
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x1C]); // movss [rbx+0x1C], xmm0
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC1]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x54]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x1C]); // roll
 
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC1]); // movss xmm0, xmm1
-    code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x58]); // mulss xmm0, [rbx+0x58]
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x14]); // movss [rbx+0x14], xmm0
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xC1]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x59, 0x43, 0x58]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x14]); // yaw
 
-    // Advance ship_z along +Z (faster when boost button r13d != 0), wrapping every 16 units so gates stream infinitely!
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x44]); // movss xmm0, [rbx+0x44] (base_speed)
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x44]); // base_speed
     code.extend_from_slice(&[0x45, 0x85, 0xED]); // test r13d, r13d
     code.extend_from_slice(&[0x74, 0x05]); // je +5
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x48]); // movss xmm0, [rbx+0x48] (boost_speed)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x10]); // addss xmm0, [rbx+0x10] (ship_z)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x10]); // movss [rbx+0x10], xmm0
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x48]); // boost_speed
+    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x10]); // addss xmm0, ship_z
+    code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x10]); // ship_z
 
     // score = int(ship_z) * 16
-    code.extend_from_slice(&[0xF3, 0x0F, 0x2C, 0xC0]); // cvttss2si eax, xmm0
-    code.extend_from_slice(&[0xC1, 0xE0, 0x04]); // shl eax, 4
-    code.extend_from_slice(&[0x89, 0x43, 0x20]); // mov [rbx+0x20], eax
+    code.extend_from_slice(&[0xF3, 0x0F, 0x2C, 0xC0]);
+    code.extend_from_slice(&[0xC1, 0xE0, 0x04]);
+    code.extend_from_slice(&[0x89, 0x43, 0x20]);
 
-    // Populate ZF3D Header at [rbx + 0x200] (15 vertices, 9 triangles = 3D Starfighter + 2 3D Portal Monolith Gates!)
-    emit_mov_mem_rbx_u32(code, 0x200, ZF3D_SCENE_MAGIC);
-    emit_mov_mem_rbx_u32(code, 0x204, 15); // vertex_count = 15
-    emit_mov_mem_rbx_u32(code, 0x208, 9); // tri_count = 9
-    code.extend_from_slice(&[0x44, 0x89, 0xAB, 0x0C, 0x02, 0x00, 0x00]); // mov [rbx+0x20C], r13d (flags)
+    // Populate ZFTX Textured 3D Header at [rbx + 0x200] (19 vertices, 11 triangles!)
+    emit_mov_mem_rbx_u32(code, 0x200, ZFTX_SCENE_MAGIC);
+    emit_mov_mem_rbx_u32(code, 0x204, 19); // vertex_count = 19
+    emit_mov_mem_rbx_u32(code, 0x208, 11); // tri_count = 11
+    code.extend_from_slice(&[0x44, 0x89, 0xAB, 0x0C, 0x02, 0x00, 0x00]); // mov [rbx+0x20C], r13d
 
-    // Write current camera pose: cam_x = ship_x * 0.65 (smooth chase lag), cam_y = ship_y + 0.55, cam_z = ship_z - 3.60
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]); // movss xmm0, [rbx+0x08]
+    // Write current camera pose
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]);
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x10, 0x02, 0x00, 0x00]); // cam_x
     code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x4B, 0x0C]); // movss xmm1, [rbx+0x0C]
     emit_mov_mem_rbx_f32(code, 0x38, 0.55);
-    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x4B, 0x38]); // addss xmm1, 0.55
+    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x4B, 0x38]);
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x8B, 0x14, 0x02, 0x00, 0x00]); // cam_y
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x53, 0x10]); // movss xmm2, [rbx+0x10] (ship_z)
-    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x53, 0x50]); // addss xmm2, -3.60
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x53, 0x10]); // movss xmm2, [rbx+0x10]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x53, 0x50]);
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x93, 0x18, 0x02, 0x00, 0x00]); // cam_z
 
     code.extend_from_slice(&[0x8B, 0x43, 0x14]);
@@ -1736,19 +2031,19 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
     code.extend_from_slice(&[0x8B, 0x43, 0x20]);
     code.extend_from_slice(&[0x89, 0x83, 0x3C, 0x02, 0x00, 0x00]); // score
 
-    // Build 15 dynamic 3D vertices at [rbx + 0x240] (each vertex = 24 bytes: x, y, z, r, g, b)!
-    // xmm0 = ship_x, xmm1 = ship_y, xmm2 = ship_z
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]); // xmm0 = ship_x
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x4B, 0x0C]); // xmm1 = ship_y
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x53, 0x10]); // xmm2 = ship_z
+    // Load xmm0 = ship_x, xmm1 = ship_y, xmm2 = ship_z for 36-byte ZFTX vertex assembly!
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x4B, 0x0C]);
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x53, 0x10]);
 
-    let (hull_c, wing_c, flare_c, gate1_c, gate2_c) = if is_xbox {
+    let (hull_c, wing_c, flare_c, gate1_c, gate2_c, runway_c) = if is_xbox {
         (
             [0.45f32, 3.90, 1.15],
             [0.25f32, 2.50, 0.70],
             [2.40f32, 5.40, 1.40],
             [0.35f32, 3.40, 1.10],
             [2.80f32, 2.30, 0.35],
+            [0.28f32, 1.65, 0.62],
         )
     } else {
         (
@@ -1757,43 +2052,48 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
             [3.80f32, 1.40, 5.20],
             [0.45f32, 2.20, 4.20],
             [3.60f32, 0.65, 2.80],
+            [0.36f32, 0.92, 2.10],
         )
     };
 
-    // Helper closure: emits `v[idx] = (xmm0 + dx, xmm1 + dy, base_z_xmm + dz, color)` via SSE2!
-    let emit_rel_vertex = |buf: &mut Vec<u8>, idx: i32, dx: f32, dy: f32, dz: f32, use_ship_z: bool, col: [f32; 3]| {
-        let v_off = 0x240 + idx * 24;
-        // xmm3 = xmm0 + dx
-        emit_mov_mem_rbx_f32(buf, 0x30, dx);
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xD8]); // movss xmm3, xmm0
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]); // addss xmm3, [rbx+0x30]
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
-        buf.extend_from_slice(&v_off.to_le_bytes());
-
-        // xmm3 = xmm1 + dy
-        emit_mov_mem_rbx_f32(buf, 0x30, dy);
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xD9]); // movss xmm3, xmm1
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]); // addss xmm3, [rbx+0x30]
-        buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
-        buf.extend_from_slice(&(v_off + 4).to_le_bytes());
-
-        // z: either ship_z + dz (moves with ship!) or anchored world Z gate!
+    #[allow(clippy::too_many_arguments)]
+    let emit_zftx_vertex = |buf: &mut Vec<u8>,
+                            idx: i32,
+                            dx: f32,
+                            dy: f32,
+                            dz: f32,
+                            use_ship_z: bool,
+                            col: [f32; 3],
+                            uv: [f32; 2],
+                            tex_id: u32| {
+        let v_off = 0x240 + idx * 36;
         if use_ship_z {
+            emit_mov_mem_rbx_f32(buf, 0x30, dx);
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xD8]); // movss xmm3, xmm0
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]);
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
+            buf.extend_from_slice(&v_off.to_le_bytes());
+
+            emit_mov_mem_rbx_f32(buf, 0x30, dy);
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xD9]); // movss xmm3, xmm1
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]);
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
+            buf.extend_from_slice(&(v_off + 4).to_le_bytes());
+
             emit_mov_mem_rbx_f32(buf, 0x30, dz);
-            buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xDA]); // movss xmm3, xmm2 (ship_z)
-            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]); // addss xmm3, [rbx+0x30]
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x10, 0xDA]); // movss xmm3, xmm2
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]);
             buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
             buf.extend_from_slice(&(v_off + 8).to_le_bytes());
         } else {
-            // World-anchored gate Z: snapped ahead of ship in 12-unit cells: `float((int(ship_z) & !7)) + dz`
+            // World-anchored Z snapped to 8-unit cells (`float((int(ship_z) & !7)) + dz`)
             buf.extend_from_slice(&[0xF3, 0x0F, 0x2C, 0xC2]); // cvttss2si eax, xmm2
-            buf.extend_from_slice(&[0x83, 0xE0, 0xF8]); // and eax, -8 (snap to 8-unit cell)
+            buf.extend_from_slice(&[0x83, 0xE0, 0xF8]); // and eax, -8
             buf.extend_from_slice(&[0xF3, 0x0F, 0x2A, 0xD8]); // cvtsi2ss xmm3, eax
             emit_mov_mem_rbx_f32(buf, 0x30, dz);
-            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]); // addss xmm3, dz
+            buf.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x5B, 0x30]);
             buf.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x9B]);
             buf.extend_from_slice(&(v_off + 8).to_le_bytes());
-            // World X and Y for gates are fixed world coordinates (dx, dy), overwrite x/y cleanly:
             emit_mov_mem_rbx_f32(buf, v_off, dx);
             emit_mov_mem_rbx_f32(buf, v_off + 4, dy);
         }
@@ -1801,57 +2101,66 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
         emit_mov_mem_rbx_f32(buf, v_off + 12, col[0]);
         emit_mov_mem_rbx_f32(buf, v_off + 16, col[1]);
         emit_mov_mem_rbx_f32(buf, v_off + 20, col[2]);
+        emit_mov_mem_rbx_f32(buf, v_off + 24, uv[0]);
+        emit_mov_mem_rbx_f32(buf, v_off + 28, uv[1]);
+        emit_mov_mem_rbx_u32(buf, v_off + 32, tex_id);
     };
 
-    // Ship 3D Mesh (3 triangles, vertices 0..8, following ship_x, ship_y, ship_z):
-    // Tri 0 (Central fuselage): nose (0, 0.05, +2.3), rear-left (-0.55, -0.10, -0.4), rear-right (+0.55, -0.10, -0.4)
-    emit_rel_vertex(code, 0, 0.0, 0.08, 2.35, true, hull_c);
-    emit_rel_vertex(code, 1, -0.58, -0.10, -0.35, true, wing_c);
-    emit_rel_vertex(code, 2, 0.58, -0.10, -0.35, true, wing_c);
-    // Tri 1 (Swept wings): wingtip-left (-1.65, -0.22, -0.55), nose-mid (0.0, 0.0, +1.35), wingtip-right (+1.65, -0.22, -0.55)
-    emit_rel_vertex(code, 3, -1.68, -0.20, -0.50, true, wing_c);
-    emit_rel_vertex(code, 4, 0.0, 0.02, 1.35, true, hull_c);
-    emit_rel_vertex(code, 5, 1.68, -0.20, -0.50, true, wing_c);
-    // Tri 2 ( dorsal fin & HDR plasma thruster flare!): top (0.0, +0.48, -0.15), left-exhaust (-0.28, -0.12, -0.55), right-exhaust (+0.28, -0.12, -0.55)
-    emit_rel_vertex(code, 6, 0.0, 0.46, -0.10, true, flare_c);
-    emit_rel_vertex(code, 7, -0.30, -0.14, -0.52, true, flare_c);
-    emit_rel_vertex(code, 8, 0.30, -0.14, -0.52, true, flare_c);
+    // 1. Textured 3D Starfighter Mesh (tex_id = 1: Armor Plating & Neon Energy Rib Seams)
+    emit_zftx_vertex(code, 0, 0.0, 0.08, 2.35, true, hull_c, [0.5, 1.0], 1);
+    emit_zftx_vertex(code, 1, -0.58, -0.10, -0.35, true, wing_c, [0.0, 0.0], 1);
+    emit_zftx_vertex(code, 2, 0.58, -0.10, -0.35, true, wing_c, [1.0, 0.0], 1);
 
-    // World-Anchored 3D Portal Gate Pair #1 (z = snapped + 9.5, left & right 3D obelisk spires):
-    emit_rel_vertex(code, 9, -3.6, 0.0, 9.5, false, gate1_c);
-    emit_rel_vertex(code, 10, -2.1, 0.0, 9.5, false, gate1_c);
-    emit_rel_vertex(code, 11, -2.8, 4.4, 9.5, false, flare_c);
+    emit_zftx_vertex(code, 3, -1.68, -0.20, -0.50, true, wing_c, [0.0, 0.0], 1);
+    emit_zftx_vertex(code, 4, 0.0, 0.02, 1.35, true, hull_c, [0.5, 1.0], 1);
+    emit_zftx_vertex(code, 5, 1.68, -0.20, -0.50, true, wing_c, [1.0, 0.0], 1);
 
-    // World-Anchored 3D Portal Gate Pair #2 (z = snapped + 9.5, right spire + distant horizon pyramid at +16.5):
-    emit_rel_vertex(code, 12, 2.1, 0.0, 9.5, false, gate1_c);
-    emit_rel_vertex(code, 13, 3.6, 0.0, 9.5, false, gate1_c);
-    emit_rel_vertex(code, 14, 2.8, 4.4, 9.5, false, gate2_c);
+    emit_zftx_vertex(code, 6, 0.0, 0.46, -0.10, true, flare_c, [0.5, 1.0], 1);
+    emit_zftx_vertex(code, 7, -0.30, -0.14, -0.52, true, flare_c, [0.0, 0.0], 1);
+    emit_zftx_vertex(code, 8, 0.30, -0.14, -0.52, true, flare_c, [1.0, 0.0], 1);
 
-    // Write 9 triangles into Index Buffer right after 15 * 24 = 360 (0x168) -> [rbx + 0x3A8]
-    let tris: [[u32; 3]; 9] = [
+    // 2. World-Anchored 3D Holo-Portal Gate Spires & Arch (tex_id = 2: Plasma Chevrons)
+    emit_zftx_vertex(code, 9, -3.6, 0.0, 9.5, false, gate1_c, [0.0, 0.0], 2);
+    emit_zftx_vertex(code, 10, -2.1, 0.0, 9.5, false, gate1_c, [1.0, 0.0], 2);
+    emit_zftx_vertex(code, 11, -2.8, 4.4, 9.5, false, flare_c, [0.5, 1.0], 2);
+
+    emit_zftx_vertex(code, 12, 2.1, 0.0, 9.5, false, gate1_c, [0.0, 0.0], 2);
+    emit_zftx_vertex(code, 13, 3.6, 0.0, 9.5, false, gate1_c, [1.0, 0.0], 2);
+    emit_zftx_vertex(code, 14, 2.8, 4.4, 9.5, false, gate2_c, [0.5, 1.0], 2);
+
+    // 3. Near-Plane Straddling 3D Perspective Runway Deck Quad (tex_id = 3: Checker + Centerline Strobe!)
+    // Spans z = snapped_z - 6.0 (behind camera!) to z = snapped_z + 18.0 (ahead of camera), exercising
+    // Sutherland-Hodgman 3D near-plane clipping and perspective-correct (u/z, v/z) every frame!
+    emit_zftx_vertex(code, 15, -1.9, -0.05, -6.0, false, runway_c, [0.0, 0.0], 3);
+    emit_zftx_vertex(code, 16, 1.9, -0.05, -6.0, false, runway_c, [1.0, 0.0], 3);
+    emit_zftx_vertex(code, 17, 1.9, -0.05, 18.0, false, runway_c, [1.0, 3.0], 3);
+    emit_zftx_vertex(code, 18, -1.9, -0.05, 18.0, false, runway_c, [0.0, 3.0], 3);
+
+    // Index Buffer right after 19 * 36 = 684 (0x2AC) -> [rbx + 0x4EC]
+    let tris: [[u32; 3]; 11] = [
         [0, 1, 2],
         [3, 4, 5],
         [6, 7, 8],
         [9, 10, 11],
         [12, 13, 14],
-        // Cross arch overhead beam linking left & right 3D portal towers!
         [11, 10, 14],
         [10, 12, 14],
-        // Wing stabilization strakes
         [0, 3, 1],
         [0, 2, 5],
+        [15, 16, 17],
+        [15, 17, 18],
     ];
     for (ti, tri) in tris.iter().enumerate() {
-        let off = 0x3A8 + (ti as i32) * 12;
+        let off = 0x4EC + (ti as i32) * 12;
         emit_mov_mem_rbx_u32(code, off, tri[0]);
         emit_mov_mem_rbx_u32(code, off + 4, tri[1]);
         emit_mov_mem_rbx_u32(code, off + 8, tri[2]);
     }
 }
 
-/// Assembles a clean-room playable **3D Xbox Series GDK (`PE32+`, `x86_64` + `SSE2`)** starfighter game!
+/// Assembles a clean-room playable widescreen `160x96` **Textured 3D Xbox Series GDK (`PE32+`, `x86_64` + `SSE2`)** game!
 pub fn build_playable_xbox_3d_game_pe64() -> Vec<u8> {
-    let mut code: Vec<u8> = Vec::with_capacity(1800);
+    let mut code: Vec<u8> = Vec::with_capacity(3200);
     let emit_call_iat = |buf: &mut Vec<u8>, target_rva: u32| {
         let next_rva = 0x1000u32 + (buf.len() as u32) + 6;
         let disp = (target_rva as i64 - next_rva as i64) as i32;
@@ -1859,47 +2168,76 @@ pub fn build_playable_xbox_3d_game_pe64() -> Vec<u8> {
         buf.extend_from_slice(&disp.to_le_bytes());
     };
 
-    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55]);
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x50]);
+    // Push 6 callee-saved regs (rbx, rsi, rdi, r12, r13, r14) + sub rsp, 0x58 -> 16-byte aligned RSP!
+    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56]);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x58]);
 
-    // Save arg0 (persistent_state_va in RCX, or 0 if single-frame) into R12
     code.extend_from_slice(&[0x49, 0x89, 0xCC]); // mov r12, rcx
 
-    // IAT 0x3030: XGameRuntimeInitialize()
-    emit_call_iat(&mut code, 0x3030);
+    // IAT 0x5010: XGameRuntimeInitialize()
+    emit_call_iat(&mut code, 0x5010);
 
-    // If R12 == 0, call kernelx!VirtualAlloc(NULL, 65536) at IAT 0x3050
-    code.extend_from_slice(&[0x4D, 0x85, 0xE4]); // test r12, r12
+    // If R12 == 0, call kernelx!VirtualAlloc(NULL, 65536) at IAT 0x5030
+    code.extend_from_slice(&[0x4D, 0x85, 0xE4]);
     let j_have_mem = code.len();
     code.extend_from_slice(&[0x75, 0x00]);
-    code.extend_from_slice(&[0x31, 0xC9]); // xor ecx, ecx
+    code.extend_from_slice(&[0x31, 0xC9]);
     code.extend_from_slice(&[0xBA]);
     code.extend_from_slice(&65536u32.to_le_bytes());
-    emit_call_iat(&mut code, 0x3050);
+    emit_call_iat(&mut code, 0x5030);
     code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
     let after_alloc = code.len();
     code[j_have_mem + 1] = (after_alloc - (j_have_mem + 2)) as u8;
 
-    // IAT 0x3040: XInputGetState(0, rsp+0x20)
+    // One-time sandboxed VFS SDK manifest read via kernelx.dll!CreateFileA + ReadFile + CloseHandle!
+    code.extend_from_slice(&[0x4C, 0x89, 0xE3]); // mov rbx, r12
+    code.extend_from_slice(&[0x8B, 0x43, 0x24]); // mov eax, [rbx+0x24]
+    code.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+    let j_vfs_done = code.len();
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jne +rel32
+
+    emit_mov_mem_rbx_u32(&mut code, 0x24, 1);
+    emit_write_ascii_at_rbx(&mut code, 0x100, b"G:\\zf_sdk_manifest.txt\0");
+
+    // CreateFileA(rcx = r12 + 0x100) at IAT 0x5050
+    code.extend_from_slice(&[0x49, 0x8D, 0x8C, 0x24, 0x00, 0x01, 0x00, 0x00]);
+    emit_call_iat(&mut code, 0x5050);
+    code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax (fd)
+
+    // ReadFile(rcx = r14, rdx = r12 + 0x140, r8d = 44, r9 = r12 + 0x13C) at IAT 0x5060
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    code.extend_from_slice(&[0x49, 0x8D, 0x94, 0x24, 0x40, 0x01, 0x00, 0x00]); // lea rdx, [r12+0x140]
+    code.extend_from_slice(&[0x41, 0xB8, 44, 0, 0, 0]); // mov r8d, 44
+    code.extend_from_slice(&[0x4D, 0x8D, 0x8C, 0x24, 0x3C, 0x01, 0x00, 0x00]); // lea r9, [r12+0x13C]
+    emit_call_iat(&mut code, 0x5060);
+
+    // CloseHandle(rcx = r14) at IAT 0x5070
+    code.extend_from_slice(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+    emit_call_iat(&mut code, 0x5070);
+
+    let after_vfs = code.len();
+    let vfs_rel = (after_vfs - (j_vfs_done + 6)) as i32;
+    code[j_vfs_done + 2..j_vfs_done + 6].copy_from_slice(&vfs_rel.to_le_bytes());
+
+    // IAT 0x5020: XInputGetState(0, rsp+0x28)
     code.extend_from_slice(&[0x31, 0xC9]);
-    code.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x20]);
-    emit_call_iat(&mut code, 0x3040);
+    code.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x28]);
+    emit_call_iat(&mut code, 0x5020);
 
-    // Run SSE2 3D flight physics & populate ZF3D vertex/index buffers at [r12 + 0x200]
-    emit_shared_3d_sse2_flight_engine(&mut code, 0x20, true);
+    emit_shared_3d_sse2_flight_engine(&mut code, 0x28, true);
 
-    // IAT 0x3060: d3d12_xs!D3D12Submit3DScene(r12 + 0x200, 128, 72)
-    code.extend_from_slice(&[0x49, 0x8D, 0x8C, 0x24, 0x00, 0x02, 0x00, 0x00]); // lea rcx, [r12+0x200]
-    code.extend_from_slice(&[0xBA, 128, 0, 0, 0]); // mov edx, 128
-    code.extend_from_slice(&[0x41, 0xB8, 72, 0, 0, 0]); // mov r8d, 72
-    emit_call_iat(&mut code, 0x3060);
+    // IAT 0x5040: d3d12_xs!D3D12Submit3DScene(r12 + 0x200, 160, 96)
+    code.extend_from_slice(&[0x49, 0x8D, 0x8C, 0x24, 0x00, 0x02, 0x00, 0x00]);
+    code.extend_from_slice(&[0xBA, 160, 0, 0, 0]);
+    code.extend_from_slice(&[0x41, 0xB8, 96, 0, 0, 0]);
+    emit_call_iat(&mut code, 0x5040);
 
     code.extend_from_slice(&[0x31, 0xC0]);
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x50]);
-    code.extend_from_slice(&[0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x58]);
+    code.extend_from_slice(&[0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
 
-    assert!(code.len() < 0x1000, "3D code fits in 4 KiB .text");
-    let mut buf = vec![0u8; 0x1800];
+    assert!(code.len() < 0x2000, "3D textured code fits in 8 KiB .text");
+    let mut buf = vec![0u8; 0x2A00];
     buf[0..2].copy_from_slice(b"MZ");
     buf[0x3C..0x40].copy_from_slice(&(0x80u32).to_le_bytes());
 
@@ -1916,27 +2254,27 @@ pub fn build_playable_xbox_3d_game_pe64() -> Vec<u8> {
     buf[opt + 24..opt + 32].copy_from_slice(&0x0000_0001_4000_0000u64.to_le_bytes());
     buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
     buf[opt + 36..opt + 40].copy_from_slice(&0x0200u32.to_le_bytes());
-    buf[opt + 56..opt + 60].copy_from_slice(&0x4000u32.to_le_bytes());
+    buf[opt + 56..opt + 60].copy_from_slice(&0x6000u32.to_le_bytes());
     buf[opt + 60..opt + 64].copy_from_slice(&0x0200u32.to_le_bytes());
     buf[opt + 68..opt + 70].copy_from_slice(&2u16.to_le_bytes());
     buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
-    buf[opt + 120..opt + 124].copy_from_slice(&0x3080u32.to_le_bytes());
-    buf[opt + 124..opt + 128].copy_from_slice(&100u32.to_le_bytes());
+    buf[opt + 120..opt + 124].copy_from_slice(&0x5100u32.to_le_bytes());
+    buf[opt + 124..opt + 128].copy_from_slice(&180u32.to_le_bytes());
 
     let sh0 = opt + 240;
     buf[sh0..sh0 + 5].copy_from_slice(b".text");
-    buf[sh0 + 8..sh0 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sh0 + 8..sh0 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
     buf[sh0 + 12..sh0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-    buf[sh0 + 16..sh0 + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sh0 + 16..sh0 + 20].copy_from_slice(&0x2000u32.to_le_bytes());
     buf[sh0 + 20..sh0 + 24].copy_from_slice(&0x0200u32.to_le_bytes());
     buf[sh0 + 36..sh0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
 
     let sh1 = sh0 + 40;
     buf[sh1..sh1 + 6].copy_from_slice(b".idata");
-    buf[sh1 + 8..sh1 + 12].copy_from_slice(&0x0400u32.to_le_bytes());
-    buf[sh1 + 12..sh1 + 16].copy_from_slice(&0x3000u32.to_le_bytes());
-    buf[sh1 + 16..sh1 + 20].copy_from_slice(&0x0400u32.to_le_bytes());
-    buf[sh1 + 20..sh1 + 24].copy_from_slice(&0x1200u32.to_le_bytes());
+    buf[sh1 + 8..sh1 + 12].copy_from_slice(&0x0800u32.to_le_bytes());
+    buf[sh1 + 12..sh1 + 16].copy_from_slice(&0x5000u32.to_le_bytes());
+    buf[sh1 + 16..sh1 + 20].copy_from_slice(&0x0800u32.to_le_bytes());
+    buf[sh1 + 20..sh1 + 24].copy_from_slice(&0x2200u32.to_le_bytes());
     buf[sh1 + 36..sh1 + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
 
     buf[0x200..0x200 + code.len()].copy_from_slice(&code);
@@ -1953,70 +2291,93 @@ pub fn build_playable_xbox_3d_game_pe64() -> Vec<u8> {
         Pe3dImport {
             dll: b"xgameruntime.dll\0",
             sym: b"XGameRuntimeInitialize\0",
-            iat_rva: 0x3030,
-            ilt_rva: 0x3100,
-            dll_rva: 0x3160,
-            hn_rva: 0x3178,
+            iat_rva: 0x5010,
+            ilt_rva: 0x5200,
+            dll_rva: 0x5300,
+            hn_rva: 0x5400,
         },
         Pe3dImport {
             dll: b"xinput1_4.dll\0",
             sym: b"XInputGetState\0",
-            iat_rva: 0x3040,
-            ilt_rva: 0x3110,
-            dll_rva: 0x3198,
-            hn_rva: 0x31B0,
+            iat_rva: 0x5020,
+            ilt_rva: 0x5210,
+            dll_rva: 0x5320,
+            hn_rva: 0x5420,
         },
         Pe3dImport {
             dll: b"kernelx.dll\0",
             sym: b"VirtualAlloc\0",
-            iat_rva: 0x3050,
-            ilt_rva: 0x3120,
-            dll_rva: 0x31C8,
-            hn_rva: 0x31E0,
+            iat_rva: 0x5030,
+            ilt_rva: 0x5220,
+            dll_rva: 0x5340,
+            hn_rva: 0x5440,
         },
         Pe3dImport {
             dll: b"d3d12_xs.dll\0",
             sym: b"D3D12Submit3DScene\0",
-            iat_rva: 0x3060,
-            ilt_rva: 0x3130,
-            dll_rva: 0x31F8,
-            hn_rva: 0x3210,
+            iat_rva: 0x5040,
+            ilt_rva: 0x5230,
+            dll_rva: 0x5360,
+            hn_rva: 0x5460,
+        },
+        Pe3dImport {
+            dll: b"kernelx.dll\0",
+            sym: b"CreateFileA\0",
+            iat_rva: 0x5050,
+            ilt_rva: 0x5240,
+            dll_rva: 0x5380,
+            hn_rva: 0x5480,
+        },
+        Pe3dImport {
+            dll: b"kernelx.dll\0",
+            sym: b"ReadFile\0",
+            iat_rva: 0x5060,
+            ilt_rva: 0x5250,
+            dll_rva: 0x53A0,
+            hn_rva: 0x54A0,
+        },
+        Pe3dImport {
+            dll: b"kernelx.dll\0",
+            sym: b"CloseHandle\0",
+            iat_rva: 0x5070,
+            ilt_rva: 0x5260,
+            dll_rva: 0x53C0,
+            hn_rva: 0x54C0,
         },
     ];
     for (idx, imp) in imports.iter().enumerate() {
-        let base_file = 0x1200usize;
-        let d_off = base_file + 0x80 + idx * 20;
+        let base_file = 0x2200usize;
+        let d_off = base_file + 0x100 + idx * 20;
         buf[d_off..d_off + 4].copy_from_slice(&imp.ilt_rva.to_le_bytes());
         buf[d_off + 12..d_off + 16].copy_from_slice(&imp.dll_rva.to_le_bytes());
         buf[d_off + 16..d_off + 20].copy_from_slice(&imp.iat_rva.to_le_bytes());
 
-        let iat_off = base_file + (imp.iat_rva - 0x3000) as usize;
-        let ilt_off = base_file + (imp.ilt_rva - 0x3000) as usize;
+        let iat_off = base_file + (imp.iat_rva - 0x5000) as usize;
+        let ilt_off = base_file + (imp.ilt_rva - 0x5000) as usize;
         buf[iat_off..iat_off + 8].copy_from_slice(&(imp.hn_rva as u64).to_le_bytes());
         buf[ilt_off..ilt_off + 8].copy_from_slice(&(imp.hn_rva as u64).to_le_bytes());
 
-        let dll_off = base_file + (imp.dll_rva - 0x3000) as usize;
+        let dll_off = base_file + (imp.dll_rva - 0x5000) as usize;
         buf[dll_off..dll_off + imp.dll.len()].copy_from_slice(imp.dll);
 
-        let hn_off = base_file + (imp.hn_rva - 0x3000) as usize;
+        let hn_off = base_file + (imp.hn_rva - 0x5000) as usize;
         buf[hn_off + 2..hn_off + 2 + imp.sym.len()].copy_from_slice(imp.sym);
     }
     buf
 }
 
-/// Assembles a clean-room playable **3D PlayStation 5 Prospero (`ELF64`, `x86_64` + `SSE2`)** game!
+/// Assembles a clean-room playable widescreen `160x96` **Textured 3D PlayStation 5 Prospero (`ELF64`, `x86_64` + `SSE2`)** game!
 pub fn build_playable_ps5_3d_game_elf64() -> Vec<u8> {
-    let mut code: Vec<u8> = Vec::with_capacity(1800);
-    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55]);
-    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x50]);
+    let mut code: Vec<u8> = Vec::with_capacity(3200);
+    code.extend_from_slice(&[0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56]);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x58]);
 
-    // Save arg0 (persistent_state_va in RDI, or 0 if single-frame) into R12
     code.extend_from_slice(&[0x49, 0x89, 0xFC]); // mov r12, rdi
     code.extend_from_slice(&[0x4D, 0x85, 0xE4]); // test r12, r12
     let j_have_mem = code.len();
     code.extend_from_slice(&[0x75, 0x00]);
 
-    // FreeBSD sys_mmap (#477): rax=477, rdi=0, rsi=65536, rdx=3 (RW), r10=0x1002
+    // FreeBSD sys_mmap (#477)
     code.extend_from_slice(&[0xB8]);
     code.extend_from_slice(&477u32.to_le_bytes());
     code.extend_from_slice(&[0x31, 0xFF]);
@@ -2031,28 +2392,62 @@ pub fn build_playable_ps5_3d_game_elf64() -> Vec<u8> {
     let after_alloc = code.len();
     code[j_have_mem + 1] = (after_alloc - (j_have_mem + 2)) as u8;
 
-    // SYSCALL #601: scePadReadState(rsp + 0x10)
-    code.extend_from_slice(&[0xB8]);
-    code.extend_from_slice(&601u32.to_le_bytes());
-    code.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x10]);
+    // One-time sandboxed VFS SDK manifest read via FreeBSD sys_open (#5) + sys_read (#3) + sys_close (#6)!
+    code.extend_from_slice(&[0x4C, 0x89, 0xE3]); // mov rbx, r12
+    code.extend_from_slice(&[0x8B, 0x43, 0x24]); // mov eax, [rbx+0x24]
+    code.extend_from_slice(&[0x85, 0xC0]);
+    let j_vfs_done = code.len();
+    code.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]);
+
+    emit_mov_mem_rbx_u32(&mut code, 0x24, 1);
+    emit_write_ascii_at_rbx(&mut code, 0x100, b"/app0/zf_sdk_manifest.txt\0");
+
+    // sys_open(rdi = r12 + 0x100, rsi = 0, rdx = 0)
+    code.extend_from_slice(&[0xB8, 5, 0, 0, 0]);
+    code.extend_from_slice(&[0x49, 0x8D, 0xBC, 0x24, 0x00, 0x01, 0x00, 0x00]);
+    code.extend_from_slice(&[0x31, 0xF6]);
+    code.extend_from_slice(&[0x31, 0xD2]);
+    code.extend_from_slice(&[0x0F, 0x05]);
+    code.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax (fd)
+
+    // sys_read(rdi = r14, rsi = r12 + 0x140, rdx = 44)
+    code.extend_from_slice(&[0xB8, 3, 0, 0, 0]);
+    code.extend_from_slice(&[0x4C, 0x89, 0xF7]); // mov rdi, r14
+    code.extend_from_slice(&[0x49, 0x8D, 0xB4, 0x24, 0x40, 0x01, 0x00, 0x00]); // lea rsi, [r12+0x140]
+    code.extend_from_slice(&[0xBA, 44, 0, 0, 0]);
     code.extend_from_slice(&[0x0F, 0x05]);
 
-    emit_shared_3d_sse2_flight_engine(&mut code, 0x10, false);
+    // sys_close(rdi = r14)
+    code.extend_from_slice(&[0xB8, 6, 0, 0, 0]);
+    code.extend_from_slice(&[0x4C, 0x89, 0xF7]);
+    code.extend_from_slice(&[0x0F, 0x05]);
 
-    // SYSCALL #603: sceAgcSubmit3DScene(r12 + 0x200, 128, 72)
+    let after_vfs = code.len();
+    let vfs_rel = (after_vfs - (j_vfs_done + 6)) as i32;
+    code[j_vfs_done + 2..j_vfs_done + 6].copy_from_slice(&vfs_rel.to_le_bytes());
+
+    // SYSCALL #601: scePadReadState(rsp + 0x18)
+    code.extend_from_slice(&[0xB8]);
+    code.extend_from_slice(&601u32.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x8D, 0x7C, 0x24, 0x18]);
+    code.extend_from_slice(&[0x0F, 0x05]);
+
+    emit_shared_3d_sse2_flight_engine(&mut code, 0x18, false);
+
+    // SYSCALL #603: sceAgcSubmit3DScene(r12 + 0x200, 160, 96)
     code.extend_from_slice(&[0xB8]);
     code.extend_from_slice(&603u32.to_le_bytes());
-    code.extend_from_slice(&[0x49, 0x8D, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00]); // lea rdi, [r12+0x200]
-    code.extend_from_slice(&[0xBE, 128, 0, 0, 0]);
-    code.extend_from_slice(&[0xBA, 72, 0, 0, 0]);
+    code.extend_from_slice(&[0x49, 0x8D, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00]);
+    code.extend_from_slice(&[0xBE, 160, 0, 0, 0]);
+    code.extend_from_slice(&[0xBA, 96, 0, 0, 0]);
     code.extend_from_slice(&[0x0F, 0x05]);
 
     code.extend_from_slice(&[0x31, 0xC0]);
-    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x50]);
-    code.extend_from_slice(&[0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x58]);
+    code.extend_from_slice(&[0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3]);
 
-    assert!(code.len() < 0x1000);
-    let mut buf = vec![0u8; 0x1400];
+    assert!(code.len() < 0x2000);
+    let mut buf = vec![0u8; 0x2400];
     buf[0..4].copy_from_slice(b"\x7FELF");
     buf[4] = 2;
     buf[5] = 1;
@@ -2072,36 +2467,36 @@ pub fn build_playable_ps5_3d_game_elf64() -> Vec<u8> {
     buf[ph0 + 4..ph0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
     buf[ph0 + 8..ph0 + 16].copy_from_slice(&0x200u64.to_le_bytes());
     buf[ph0 + 16..ph0 + 24].copy_from_slice(&0x0000_0008_0000_0200u64.to_le_bytes());
-    buf[ph0 + 32..ph0 + 40].copy_from_slice(&0x1000u64.to_le_bytes());
-    buf[ph0 + 40..ph0 + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+    buf[ph0 + 32..ph0 + 40].copy_from_slice(&0x2000u64.to_le_bytes());
+    buf[ph0 + 40..ph0 + 48].copy_from_slice(&0x2000u64.to_le_bytes());
     buf[ph0 + 48..ph0 + 56].copy_from_slice(&0x4000u64.to_le_bytes());
 
     let ph1 = ph0 + 56;
     buf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes());
     buf[ph1 + 4..ph1 + 8].copy_from_slice(&4u32.to_le_bytes());
-    buf[ph1 + 8..ph1 + 16].copy_from_slice(&0x1200u64.to_le_bytes());
-    buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x0000_0008_0000_1200u64.to_le_bytes());
+    buf[ph1 + 8..ph1 + 16].copy_from_slice(&0x2200u64.to_le_bytes());
+    buf[ph1 + 16..ph1 + 24].copy_from_slice(&0x0000_0008_0000_2200u64.to_le_bytes());
     buf[ph1 + 32..ph1 + 40].copy_from_slice(&48u64.to_le_bytes());
     buf[ph1 + 40..ph1 + 48].copy_from_slice(&48u64.to_le_bytes());
 
     buf[0x200..0x200 + code.len()].copy_from_slice(&code);
-    buf[0x1200..0x1208].copy_from_slice(&1u64.to_le_bytes());
-    buf[0x1208..0x1210].copy_from_slice(&1u64.to_le_bytes());
-    buf[0x1210..0x1218].copy_from_slice(&5u64.to_le_bytes());
-    buf[0x1218..0x1220].copy_from_slice(&0x0000_0008_0000_1240u64.to_le_bytes());
+    buf[0x2200..0x2208].copy_from_slice(&1u64.to_le_bytes());
+    buf[0x2208..0x2210].copy_from_slice(&1u64.to_le_bytes());
+    buf[0x2210..0x2218].copy_from_slice(&5u64.to_le_bytes());
+    buf[0x2218..0x2220].copy_from_slice(&0x0000_0008_0000_2240u64.to_le_bytes());
     let st = b"\0libSceAgcDriver.sprx\0";
-    buf[0x1240..0x1240 + st.len()].copy_from_slice(st);
+    buf[0x2240..0x2240 + st.len()].copy_from_slice(st);
     buf
 }
 
 fn emit_shared_64x40_pixel_kernel(code: &mut Vec<u8>) {
-    code.extend_from_slice(&[0x45, 0x89, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00]); // mov [r12+0x1000], r8d
-    code.extend_from_slice(&[0x45, 0x89, 0x8C, 0x24, 0x04, 0x10, 0x00, 0x00]); // mov [r12+0x1004], r9d
+    code.extend_from_slice(&[0x45, 0x89, 0x84, 0x24, 0x00, 0x10, 0x00, 0x00]);
+    code.extend_from_slice(&[0x45, 0x89, 0x8C, 0x24, 0x04, 0x10, 0x00, 0x00]);
 
-    code.extend_from_slice(&[0x4C, 0x89, 0xE3]); // mov rbx, r12
-    code.extend_from_slice(&[0x31, 0xF6]); // xor esi, esi (y = 0)
+    code.extend_from_slice(&[0x4C, 0x89, 0xE3]);
+    code.extend_from_slice(&[0x31, 0xF6]);
     let loop_y = code.len();
-    code.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi (x = 0)
+    code.extend_from_slice(&[0x31, 0xFF]);
     let loop_x = code.len();
 
     code.extend_from_slice(&[0x48, 0x89, 0xF8]);
@@ -2464,38 +2859,56 @@ mod tests {
     }
 
     #[test]
-    fn test_3d_sse2_persistent_console_session_and_save_load_state() {
+    fn test_3d_zftx_vfs_taa_and_zfsave_binary_roundtrip() {
         for (rom, expected_plat) in [
-            (build_playable_xbox_3d_game_pe64(), ConsolePlatform::XboxSeriesGdk),
+            (
+                build_playable_xbox_3d_game_pe64(),
+                ConsolePlatform::XboxSeriesGdk,
+            ),
             (
                 build_playable_ps5_3d_game_elf64(),
                 ConsolePlatform::PlayStationProspero,
             ),
         ] {
-            let mut session = ConsoleSession::from_rom_bytes(rom).expect("boot 3D ROM");
+            let mut session = ConsoleSession::from_rom_bytes(rom).expect("boot 3D ZFTX ROM");
             let pad_right = UnifiedPadState {
                 buttons_mask: 1,
                 left_stick: (0.90, -0.60),
                 ..Default::default()
             };
 
+            // Step 2 frames so TAA temporal history buffer is warm!
             let (rep1, f1) = session
-                .step_frame(pad_right, 1.25, 0.5, 0.65)
+                .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
                 .expect("frame 1");
             assert_eq!(rep1.platform, expected_plat);
-            assert_eq!(f1.width, 128);
-            assert_eq!(f1.height, 72);
-            assert!(rep1.triangles_3d >= 5);
+            assert_eq!(f1.width, 160);
+            assert_eq!(f1.height, 96);
+            assert!(rep1.triangles_3d >= 9);
+            assert_eq!(rep1.vfs_ops_count, 3, "SDK manifest open + read + close");
 
-            // Save emulator state after frame 1
-            let saved = session.save_state();
+            // Verify guest RAM at [persist_va + 0x140] actually received the VFS file contents!
+            let manifest_slice = session
+                .hle
+                .memory
+                .read_bytes(session.persist_va + 0x140, 23)
+                .unwrap();
+            assert_eq!(manifest_slice, b"Zero-Frontier Clean-Roo");
 
-            // Step 5 more frames holding right + boost -> ship flies further forward & right!
+            let (_rep2, _f2) = session
+                .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
+                .expect("frame 2 (populates TAA history)");
+
+            // Serialize full VM state + TAA temporal history into `.zfsave` bytes!
+            let zfsave_blob = session.save_state().to_zfsave_bytes();
+            assert!(zfsave_blob.starts_with(ZFSAVE_MAGIC));
+
+            // Step 4 more frames holding right + boost -> ship flies further forward & right!
             let mut last_rep = rep1.clone();
             let mut last_frame = f1;
-            for _ in 0..5 {
+            for _ in 0..4 {
                 let (r, f) = session
-                    .step_frame(pad_right, 1.25, 0.5, 0.65)
+                    .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
                     .expect("subsequent frame");
                 last_rep = r;
                 last_frame = f;
@@ -2504,21 +2917,69 @@ mod tests {
             assert!(last_rep.player_pos.0 > rep1.player_pos.0);
             assert!(last_rep.score > rep1.score);
 
-            // Restore Save State -> next identical step MUST reproduce frame 2 deterministically!
-            let (rep2_expected, f2_expected) = {
+            // Decode `.zfsave` binary and restore -> next frame MUST match clean Frame 3 bit-for-bit!
+            let (_rep3_expected, f3_expected) = {
                 let mut clone_sess =
                     ConsoleSession::from_rom_bytes(session.raw_rom.clone()).unwrap();
-                let _ = clone_sess.step_frame(pad_right, 1.25, 0.5, 0.65).unwrap();
-                clone_sess.step_frame(pad_right, 1.25, 0.5, 0.65).unwrap()
+                let _ = clone_sess
+                    .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
+                    .unwrap();
+                let _ = clone_sess
+                    .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
+                    .unwrap();
+                clone_sess
+                    .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
+                    .unwrap()
             };
-            session.load_state(&saved);
-            let (rep2_restored, f2_restored) = session
-                .step_frame(pad_right, 1.25, 0.5, 0.65)
-                .expect("restored frame 2");
-            assert_eq!(rep2_restored.frame_number, rep2_expected.frame_number);
-            assert_eq!(f2_restored.frame_sha256, f2_expected.frame_sha256);
-            assert_ne!(f2_restored.frame_sha256, last_frame.frame_sha256);
+            let decoded_snap =
+                ConsoleStateSnapshot::from_zfsave_bytes(&zfsave_blob).expect("decode .zfsave");
+            session.load_state(&decoded_snap);
+            let (rep3_restored, f3_restored) = session
+                .step_frame_with_options(pad_right, 1.25, 0.5, 0.75, 0.65)
+                .expect("restored frame 3");
+            assert_eq!(rep3_restored.frame_number, 3);
+            assert_eq!(f3_restored.frame_sha256, f3_expected.frame_sha256);
+            assert_ne!(f3_restored.frame_sha256, last_frame.frame_sha256);
         }
+    }
+
+    #[test]
+    fn test_packed_4lane_sse_simd_ops() {
+        // Test MOVUPS, ADDPS, MULPS, SQRTPS inside W^X RX segment
+        let mut hle = HleKernel::new(ConsolePlatform::DesktopHomebrew, ".");
+        let code_va = hle.memory.alloc(4096, PagePerms::RW, "simd_code").unwrap();
+        let data_va = hle.memory.alloc(4096, PagePerms::RW, "simd_data").unwrap();
+        let vec_a = [4.0f32, 9.0, 16.0, 25.0];
+        let vec_b = [2.0f32, 3.0, 4.0, 5.0];
+        let mut raw_data = Vec::new();
+        for v in vec_a {
+            raw_data.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in vec_b {
+            raw_data.extend_from_slice(&v.to_le_bytes());
+        }
+        hle.memory.write_bytes(data_va, &raw_data).unwrap();
+
+        // movups xmm0, [rcx]; sqrtps xmm0, xmm0; movups xmm1, [rcx+16]; mulps xmm0, xmm1; movups [rcx+32], xmm0; xor eax, eax; ret
+        let code: &[u8] = &[
+            0x0F, 0x10, 0x01, // movups xmm0, [rcx]
+            0x0F, 0x51, 0xC0, // sqrtps xmm0, xmm0 -> [2, 3, 4, 5]
+            0x0F, 0x10, 0x49, 0x10, // movups xmm1, [rcx+16] -> [2, 3, 4, 5]
+            0x0F, 0x59, 0xC1, // mulps xmm0, xmm1 -> [4, 9, 16, 25]
+            0x0F, 0x58, 0xC1, // addps xmm0, xmm1 -> [6, 12, 20, 30]
+            0x0F, 0x11, 0x41, 0x20, // movups [rcx+32], xmm0
+            0x31, 0xC0, // xor eax, eax
+            0xC3, // ret
+        ];
+        hle.memory
+            .map_fixed(code_va, 4096, PagePerms::RX, "simd_rx", code)
+            .unwrap();
+        let stack_va = hle.memory.alloc(16384, PagePerms::RW, "stack").unwrap();
+        let mut cpu = GuestCpuX64::new();
+        cpu.reset_entry_frame(&mut hle, code_va, stack_va + 16000, data_va)
+            .unwrap();
+        assert_eq!(cpu.run(&mut hle, 64).unwrap(), 0);
+        assert_eq!(cpu.xmm[0], [6.0, 12.0, 20.0, 30.0]);
     }
 
     #[test]

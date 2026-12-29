@@ -1,27 +1,52 @@
-//! `zf-gpu`: Unified Multi-Console 2D/3D Render Graph, Z-Buffer Rasterizer & Command Translator.
+//! `zf-gpu`: Unified Multi-Console 2D/3D Render Graph, Near-Plane Clipper, UV Rasterizer & TAA Graph.
 //!
 //! Translates guest graphics/compute command streams from:
 //! - **Xbox Series GDK (`D3D12X`)** 2D/3D command lists, and
 //! - **PlayStation Orbis/Prospero (`GNM` / `AGC`)** PM4/DCB 2D/3D command buffers
 //!
 //! into a deterministic desktop frame pipeline backed by:
-//! 1. Perspective-projected, frustum-clipped, depth-buffered (`Z-buffer`) 3D triangle & neon-edge
-//!    HDR rasterization with per-pixel 3D camera-reprojection motion vectors,
+//! 1. Sutherland-Hodgman 3D near-plane (`z_near`) triangle clipping, perspective-correct `(u/z, v/z)`
+//!    procedural UV texture mapping, floating-point depth-buffered (`Z-buffer`) HDR rasterization,
+//!    and per-pixel 3D camera-reprojection motion vectors,
 //! 2. `zf-shader` (RDNA2 `gfx10` -> SPIR-V 1.3), and
-//! 3. `zf-zero-kernels` (Z3-verified Tbench Zero compute passes: `untile_sw4kb` -> `hdr_tonemap_pq`
-//!    -> `frame_warp` -> `cas_sharpen` + `audio_spatial_mix`).
+//! 3. `zf-zero-kernels` (36/36 Z3-verified Tbench Zero compute passes: `untile_sw4kb` ->
+//!    `hdr_tonemap_pq` -> `frame_warp` -> `taa_resolve` -> `cas_sharpen` + `audio_spatial_mix`).
 
 use zf_core::{sha256_hex, ConsolePlatform, FrameTelemetry};
 use zf_shader::{ShaderDecodeError, ShaderPipelineCache};
 use zf_zero_kernels::{
-    audio_spatial_mix, cas_sharpen, encode_morton_sw4kb, frame_warp, hdr_tonemap_pq, untile_sw4kb,
-    AlignedBuffer, ZeroStatus,
+    audio_spatial_mix, cas_sharpen, encode_morton_sw4kb, frame_warp, hdr_tonemap_pq, taa_resolve,
+    untile_sw4kb, AlignedBuffer, ZeroStatus,
 };
+
+pub const Z_NEAR_CLIP: f32 = 0.20;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Vertex3D {
     pub pos: [f32; 3],
     pub color_hdr: [f32; 3],
+    pub uv: [f32; 2],
+    pub tex_id: u32,
+}
+
+impl Vertex3D {
+    pub const fn solid(pos: [f32; 3], color_hdr: [f32; 3]) -> Self {
+        Self {
+            pos,
+            color_hdr,
+            uv: [0.0, 0.0],
+            tex_id: 0,
+        }
+    }
+
+    pub const fn textured(pos: [f32; 3], color_hdr: [f32; 3], uv: [f32; 2], tex_id: u32) -> Self {
+        Self {
+            pos,
+            color_hdr,
+            uv,
+            tex_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,14 +124,118 @@ pub struct Scene3DDesc {
     pub audio_chord_gain: f32,
 }
 
+#[derive(Clone, Copy)]
+struct CamClippedVertex {
+    cam: [f32; 3],
+    world: [f32; 3],
+    color_hdr: [f32; 3],
+    uv: [f32; 2],
+    tex_id: u32,
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn lerp_cam_vertex(a: CamClippedVertex, b: CamClippedVertex, t: f32) -> CamClippedVertex {
+    CamClippedVertex {
+        cam: lerp3(a.cam, b.cam, t),
+        world: lerp3(a.world, b.world, t),
+        color_hdr: lerp3(a.color_hdr, b.color_hdr, t),
+        uv: [
+            a.uv[0] + (b.uv[0] - a.uv[0]) * t,
+            a.uv[1] + (b.uv[1] - a.uv[1]) * t,
+        ],
+        tex_id: a.tex_id,
+    }
+}
+
+/// Sutherland-Hodgman 3D near-plane (`cam_z >= Z_NEAR_CLIP`) polygon clipper emitting 0, 1, or 2 triangles.
+fn clip_triangle_near_plane(
+    tri: [CamClippedVertex; 3],
+    out: &mut Vec<[CamClippedVertex; 3]>,
+) {
+    out.clear();
+    let mut poly = Vec::with_capacity(4);
+    let edges = [(tri[2], tri[0]), (tri[0], tri[1]), (tri[1], tri[2])];
+    for (prev, curr) in edges {
+        let in_prev = prev.cam[2] >= Z_NEAR_CLIP;
+        let in_curr = curr.cam[2] >= Z_NEAR_CLIP;
+        if in_prev != in_curr {
+            let denom = curr.cam[2] - prev.cam[2];
+            let t = if denom.abs() > 1e-6 {
+                ((Z_NEAR_CLIP - prev.cam[2]) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            poly.push(lerp_cam_vertex(prev, curr, t));
+        }
+        if in_curr {
+            poly.push(curr);
+        }
+    }
+    if poly.len() == 3 {
+        out.push([poly[0], poly[1], poly[2]]);
+    } else if poly.len() == 4 {
+        out.push([poly[0], poly[1], poly[2]]);
+        out.push([poly[0], poly[2], poly[3]]);
+    }
+}
+
+/// Samples Zero-Frontier's procedural clean-room HDR console texture atlas (`tex_id` 0..=3).
+#[inline]
+pub fn sample_procedural_texture(tex_id: u32, u: f32, v: f32) -> [f32; 3] {
+    match tex_id {
+        0 => [1.0, 1.0, 1.0],
+        1 => {
+            // Starfighter Hull Armor Plating & Glowing Energy Rib Seams
+            let fu = (u * 3.0).rem_euclid(1.0);
+            let fv = (v * 3.0).rem_euclid(1.0);
+            let seam = !(0.11..=0.89).contains(&fu) || !(0.11..=0.89).contains(&fv);
+            if seam {
+                [1.55, 1.80, 1.90]
+            } else {
+                let plate = (((u * 6.0).floor() as i32 + (v * 6.0).floor() as i32) & 1) as f32;
+                let base = 0.72 + 0.22 * plate;
+                [base, base * 1.04, base * 1.08]
+            }
+        }
+        2 => {
+            // Holo-Portal Plasma Chevron Ring Texture
+            let chevron = (v * 5.0 + (u - 0.5).abs() * 2.5).rem_euclid(1.0);
+            if chevron < 0.36 {
+                [1.75, 1.45, 1.95]
+            } else {
+                [0.58, 0.72, 0.92]
+            }
+        }
+        _ => {
+            // Perspective Runway Deck Checker & Centerline Strobe Beacon
+            let uu = u.rem_euclid(1.0);
+            let vv = v.rem_euclid(1.0);
+            if (uu - 0.5).abs() < 0.065 && (v * 6.0).rem_euclid(1.0) < 0.58 {
+                [2.20, 2.10, 1.45]
+            } else {
+                let chk = (((u * 6.0).floor() as i32 + (v * 10.0).floor() as i32) & 1) as f32;
+                let g = 0.42 + 0.78 * chk;
+                [g * 0.85, g, g * 1.05]
+            }
+        }
+    }
+}
+
 #[inline]
 fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-/// Rasterizes a guest 3D vertex/index command buffer with a floating-point depth buffer (`Z-buffer`),
-/// perspective-correct `1/z` attribute interpolation, neon edge glow, and per-pixel 3D camera
-/// motion vectors into console `8x8` Morton-tiled HDR surfaces (`SW_4KB`).
+/// Rasterizes a guest 3D vertex/index command buffer with near-plane clipping, floating-point
+/// `Z-buffer`, perspective-correct `(1/z, u/z, v/z)` UV texture mapping, neon edge glow, and
+/// per-pixel 3D camera motion vectors into console `8x8` Morton-tiled HDR surfaces (`SW_4KB`).
 pub fn rasterize_3d_scene(scene: &Scene3DDesc, audio_frames: usize) -> (GuestFrameInputs, usize) {
     let width = scene.width;
     let height = scene.height;
@@ -132,7 +261,6 @@ pub fn rasterize_3d_scene(scene: &Scene3DDesc, audio_frames: usize) -> (GuestFra
             let idx = y * width + x;
             if vf <= horizon_y {
                 let t = (vf / horizon_y.max(0.01)).clamp(0.0, 1.0);
-                // Sun/nebula core shifted by camera yaw
                 let sun_u = 0.5 - (scene.camera.yaw * 0.32).sin() * 0.35;
                 let sun_v = (horizon_y - 0.16).max(0.08);
                 let du = uf - sun_u;
@@ -151,7 +279,8 @@ pub fn rasterize_3d_scene(scene: &Scene3DDesc, audio_frames: usize) -> (GuestFra
             } else {
                 let dy = (vf - horizon_y).max(0.015);
                 let world_dist = 1.6 / dy;
-                let world_x = (uf - 0.5) * world_dist * 2.4 + scene.camera.eye[0]
+                let world_x = (uf - 0.5) * world_dist * 2.4
+                    + scene.camera.eye[0]
                     + scene.camera.yaw.sin() * world_dist * 0.6;
                 let world_z = world_dist + scene.camera.eye[2];
                 let gx = (world_x * 0.55).fract().abs();
@@ -168,10 +297,11 @@ pub fn rasterize_3d_scene(scene: &Scene3DDesc, audio_frames: usize) -> (GuestFra
         }
     }
 
-    // 2. Perspective-correct depth-buffered 3D triangle rasterizer
+    // 2. Near-plane clipped, perspective-correct UV textured & depth-buffered 3D triangle rasterizer
     let mut tris_drawn = 0usize;
     let w_i32 = width as i32;
     let h_i32 = height as i32;
+    let mut clipped_tris = Vec::with_capacity(2);
 
     for tri in &scene.triangles {
         let (Some(&v0), Some(&v1), Some(&v2)) = (
@@ -182,114 +312,133 @@ pub fn rasterize_3d_scene(scene: &Scene3DDesc, audio_frames: usize) -> (GuestFra
             continue;
         };
 
-        let c0 = scene.camera.world_to_camera(v0.pos);
-        let c1 = scene.camera.world_to_camera(v1.pos);
-        let c2 = scene.camera.world_to_camera(v2.pos);
-        if c0[2] <= 0.25 || c1[2] <= 0.25 || c2[2] <= 0.25 {
-            continue;
-        }
+        let raw_cv = [
+            CamClippedVertex {
+                cam: scene.camera.world_to_camera(v0.pos),
+                world: v0.pos,
+                color_hdr: v0.color_hdr,
+                uv: v0.uv,
+                tex_id: v0.tex_id,
+            },
+            CamClippedVertex {
+                cam: scene.camera.world_to_camera(v1.pos),
+                world: v1.pos,
+                color_hdr: v1.color_hdr,
+                uv: v1.uv,
+                tex_id: v1.tex_id,
+            },
+            CamClippedVertex {
+                cam: scene.camera.world_to_camera(v2.pos),
+                world: v2.pos,
+                color_hdr: v2.color_hdr,
+                uv: v2.uv,
+                tex_id: v2.tex_id,
+            },
+        ];
 
-        // Camera-space face normal for directional HDR lighting
-        let ux = c1[0] - c0[0];
-        let uy = c1[1] - c0[1];
-        let uz = c1[2] - c0[2];
-        let vx = c2[0] - c0[0];
-        let vy = c2[1] - c0[1];
-        let vz = c2[2] - c0[2];
-        let nx = uy * vz - uz * vy;
-        let ny = uz * vx - ux * vz;
-        let nz = ux * vy - uy * vx;
-        let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
-        let ndotl = ((nx * 0.35 + ny * 0.78 - nz * 0.52) / n_len).abs();
-        let shade = 0.52 + 0.68 * ndotl;
+        clip_triangle_near_plane(raw_cv, &mut clipped_tris);
+        for &[mut cv0, mut cv1, cv2] in &clipped_tris {
+            let ux = cv1.cam[0] - cv0.cam[0];
+            let uy = cv1.cam[1] - cv0.cam[1];
+            let uz = cv1.cam[2] - cv0.cam[2];
+            let vx = cv2.cam[0] - cv0.cam[0];
+            let vy = cv2.cam[1] - cv0.cam[1];
+            let vz = cv2.cam[2] - cv0.cam[2];
+            let nx = uy * vz - uz * vy;
+            let ny = uz * vx - ux * vz;
+            let nz = ux * vy - uy * vx;
+            let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+            let ndotl = ((nx * 0.35 + ny * 0.78 - nz * 0.52) / n_len).abs();
+            let shade = 0.54 + 0.66 * ndotl;
 
-        let (mut x0, mut y0) = scene.camera.project_cam(c0, width, height);
-        let (mut x1, mut y1) = scene.camera.project_cam(c1, width, height);
-        let (x2, y2) = scene.camera.project_cam(c2, width, height);
-        let mut vc0 = v0;
-        let mut vc1 = v1;
-        let mut z0 = c0[2];
-        let mut z1 = c1[2];
-        let z2 = c2[2];
+            let (mut x0, mut y0) = scene.camera.project_cam(cv0.cam, width, height);
+            let (mut x1, mut y1) = scene.camera.project_cam(cv1.cam, width, height);
+            let (x2, y2) = scene.camera.project_cam(cv2.cam, width, height);
 
-        // Two-sided winding normalization so rotated 3D wings/gates render from all angles
-        let mut area = edge_fn(x0, y0, x1, y1, x2, y2);
-        if area.abs() < 0.25 {
-            continue;
-        }
-        if area < 0.0 {
-            std::mem::swap(&mut x0, &mut x1);
-            std::mem::swap(&mut y0, &mut y1);
-            std::mem::swap(&mut vc0, &mut vc1);
-            std::mem::swap(&mut z0, &mut z1);
-            area = -area;
-        }
+            let mut area = edge_fn(x0, y0, x1, y1, x2, y2);
+            if area.abs() < 0.25 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut x0, &mut x1);
+                std::mem::swap(&mut y0, &mut y1);
+                std::mem::swap(&mut cv0, &mut cv1);
+                area = -area;
+            }
 
-        let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
-        let max_x = x0.max(x1).max(x2).ceil().min((w_i32 - 1) as f32) as i32;
-        let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
-        let max_y = y0.max(y1).max(y2).ceil().min((h_i32 - 1) as f32) as i32;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
+            let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
+            let max_x = x0.max(x1).max(x2).ceil().min((w_i32 - 1) as f32) as i32;
+            let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
+            let max_y = y0.max(y1).max(y2).ceil().min((h_i32 - 1) as f32) as i32;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
 
-        tris_drawn += 1;
-        let inv_area = 1.0 / area;
-        let inv_z0 = 1.0 / z0;
-        let inv_z1 = 1.0 / z1;
-        let inv_z2 = 1.0 / z2;
+            tris_drawn += 1;
+            let inv_area = 1.0 / area;
+            let inv_z0 = 1.0 / cv0.cam[2];
+            let inv_z1 = 1.0 / cv1.cam[2];
+            let inv_z2 = 1.0 / cv2.cam[2];
+            let tex_id = cv0.tex_id;
 
-        for py in min_y..=max_y {
-            let fy = (py as f32) + 0.5;
-            for px in min_x..=max_x {
-                let fx = (px as f32) + 0.5;
-                let w0 = edge_fn(x1, y1, x2, y2, fx, fy) * inv_area;
-                let w1 = edge_fn(x2, y2, x0, y0, fx, fy) * inv_area;
-                let w2 = edge_fn(x0, y0, x1, y1, fx, fy) * inv_area;
-                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                    continue;
-                }
+            for py in min_y..=max_y {
+                let fy = (py as f32) + 0.5;
+                for px in min_x..=max_x {
+                    let fx = (px as f32) + 0.5;
+                    let w0 = edge_fn(x1, y1, x2, y2, fx, fy) * inv_area;
+                    let w1 = edge_fn(x2, y2, x0, y0, fx, fy) * inv_area;
+                    let w2 = edge_fn(x0, y0, x1, y1, fx, fy) * inv_area;
+                    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                        continue;
+                    }
 
-                let inv_z = w0 * inv_z0 + w1 * inv_z1 + w2 * inv_z2;
-                let z = 1.0 / inv_z.max(1e-5);
-                let idx = (py as usize) * width + (px as usize);
-                if z >= depth_z[idx] {
-                    continue;
-                }
-                depth_z[idx] = z;
+                    let inv_z = w0 * inv_z0 + w1 * inv_z1 + w2 * inv_z2;
+                    let z = 1.0 / inv_z.max(1e-5);
+                    let idx = (py as usize) * width + (px as usize);
+                    if z >= depth_z[idx] {
+                        continue;
+                    }
+                    depth_z[idx] = z;
 
-                let b0 = (w0 * inv_z0) * z;
-                let b1 = (w1 * inv_z1) * z;
-                let b2 = (w2 * inv_z2) * z;
+                    let b0 = (w0 * inv_z0) * z;
+                    let b1 = (w1 * inv_z1) * z;
+                    let b2 = (w2 * inv_z2) * z;
 
-                let min_bary = w0.min(w1).min(w2);
-                let edge_glow = if min_bary < 0.085 {
-                    1.0 + scene.wireframe_boost * (1.0 - min_bary / 0.085)
-                } else {
-                    1.0
-                };
+                    let u_tex = b0 * cv0.uv[0] + b1 * cv1.uv[0] + b2 * cv2.uv[0];
+                    let v_tex = b0 * cv0.uv[1] + b1 * cv1.uv[1] + b2 * cv2.uv[1];
+                    let tex_rgb = sample_procedural_texture(tex_id, u_tex, v_tex);
 
-                lin_r[idx] = (b0 * vc0.color_hdr[0] + b1 * vc1.color_hdr[0] + b2 * v2.color_hdr[0])
-                    * shade
-                    * edge_glow;
-                lin_g[idx] = (b0 * vc0.color_hdr[1] + b1 * vc1.color_hdr[1] + b2 * v2.color_hdr[1])
-                    * shade
-                    * edge_glow;
-                lin_b[idx] = (b0 * vc0.color_hdr[2] + b1 * vc1.color_hdr[2] + b2 * v2.color_hdr[2])
-                    * shade
-                    * edge_glow;
+                    let min_bary = w0.min(w1).min(w2);
+                    let edge_glow = if min_bary < 0.080 {
+                        1.0 + scene.wireframe_boost * (1.0 - min_bary / 0.080)
+                    } else {
+                        1.0
+                    };
 
-                // Per-pixel 3D world-to-previous-camera motion vector for Zero `frame_warp`
-                let world_pt = [
-                    b0 * vc0.pos[0] + b1 * vc1.pos[0] + b2 * v2.pos[0],
-                    b0 * vc0.pos[1] + b1 * vc1.pos[1] + b2 * v2.pos[1],
-                    b0 * vc0.pos[2] + b1 * vc1.pos[2] + b2 * v2.pos[2],
-                ];
-                let prev_cam_pt = scene.prev_camera.world_to_camera(world_pt);
-                if prev_cam_pt[2] > 0.2 {
-                    let (psx, psy) = scene.prev_camera.project_cam(prev_cam_pt, width, height);
-                    mv_x[idx] = (fx - psx).clamp(-5.0, 5.0);
-                    mv_y[idx] = (fy - psy).clamp(-5.0, 5.0);
+                    lin_r[idx] = (b0 * cv0.color_hdr[0] + b1 * cv1.color_hdr[0] + b2 * cv2.color_hdr[0])
+                        * tex_rgb[0]
+                        * shade
+                        * edge_glow;
+                    lin_g[idx] = (b0 * cv0.color_hdr[1] + b1 * cv1.color_hdr[1] + b2 * cv2.color_hdr[1])
+                        * tex_rgb[1]
+                        * shade
+                        * edge_glow;
+                    lin_b[idx] = (b0 * cv0.color_hdr[2] + b1 * cv1.color_hdr[2] + b2 * cv2.color_hdr[2])
+                        * tex_rgb[2]
+                        * shade
+                        * edge_glow;
+
+                    let world_pt = [
+                        b0 * cv0.world[0] + b1 * cv1.world[0] + b2 * cv2.world[0],
+                        b0 * cv0.world[1] + b1 * cv1.world[1] + b2 * cv2.world[1],
+                        b0 * cv0.world[2] + b1 * cv1.world[2] + b2 * cv2.world[2],
+                    ];
+                    let prev_cam_pt = scene.prev_camera.world_to_camera(world_pt);
+                    if prev_cam_pt[2] > 0.2 {
+                        let (psx, psy) = scene.prev_camera.project_cam(prev_cam_pt, width, height);
+                        mv_x[idx] = (fx - psx).clamp(-5.0, 5.0);
+                        mv_y[idx] = (fy - psy).clamp(-5.0, 5.0);
+                    }
                 }
             }
         }
@@ -342,6 +491,8 @@ pub enum ConsoleGpuCommand {
     TonemapHdr { exposure: f32 },
     /// Apply late-latch Motion-Vector Asynchronous Frame Warp (`0.0 <= dt <= 1.0`).
     AsyncFrameWarp { dt: f32 },
+    /// Apply 9-tap neighborhood-clamped Temporal Anti-Aliasing (`0.0 <= alpha <= 0.98`).
+    TemporalAntiAlias { alpha: f32 },
     /// Apply 5-tap Contrast-Adaptive Spatial Sharpening (`0.0 <= sharpness <= 1.0`).
     ContrastAdaptiveSharpen { sharpness: f32 },
     /// Downmix 4-channel console spatial audio bed to stereo PCM.
@@ -383,8 +534,7 @@ pub struct GuestFrameInputs {
 }
 
 impl GuestFrameInputs {
-    /// Synthesizes a clean-room multi-console HDR procedural test scene (sky gradient, neon sun disc,
-    /// checker horizon grid, camera pan motion vectors, and 440Hz/660Hz 4ch spatial audio chord).
+    /// Synthesizes a clean-room multi-console HDR procedural test scene.
     pub fn synthesize_cleanroom_scene(width: usize, height: usize, audio_frames: usize) -> Self {
         assert!(width >= 16 && height >= 16 && (width & 7) == 0 && (height & 7) == 0);
         let pixels = width * height;
@@ -475,10 +625,17 @@ impl RenderedFrameOutput {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RenderHistorySnapshot {
+    pub presented_frames: u64,
+    pub history: Option<(usize, usize, [Vec<f32>; 3])>,
+}
+
 pub struct DesktopRenderGraph {
     pub platform: ConsolePlatform,
     pub shader_cache: ShaderPipelineCache,
     pub presented_frames: u64,
+    history_rgb: Option<(usize, usize, [AlignedBuffer<f32>; 3])>,
 }
 
 impl DesktopRenderGraph {
@@ -487,7 +644,33 @@ impl DesktopRenderGraph {
             platform,
             shader_cache: ShaderPipelineCache::default(),
             presented_frames: 0,
+            history_rgb: None,
         }
+    }
+
+    pub fn snapshot_history(&self) -> RenderHistorySnapshot {
+        RenderHistorySnapshot {
+            presented_frames: self.presented_frames,
+            history: self
+                .history_rgb
+                .as_ref()
+                .map(|(w, h, p)| (*w, *h, [p[0].to_vec(), p[1].to_vec(), p[2].to_vec()])),
+        }
+    }
+
+    pub fn restore_history(&mut self, snap: &RenderHistorySnapshot) {
+        self.presented_frames = snap.presented_frames;
+        self.history_rgb = snap.history.as_ref().map(|(w, h, p)| {
+            (
+                *w,
+                *h,
+                [
+                    AlignedBuffer::from_slice(&p[0]),
+                    AlignedBuffer::from_slice(&p[1]),
+                    AlignedBuffer::from_slice(&p[2]),
+                ],
+            )
+        });
     }
 
     /// Executes a full console command stream over `GuestFrameInputs` using Z3-verified Zero kernels.
@@ -505,6 +688,7 @@ impl DesktopRenderGraph {
             AlignedBuffer::<f32>::zeroed(pixels),
         ];
         let mut scratch = AlignedBuffer::<f32>::zeroed(pixels);
+        let mut warped_hist = AlignedBuffer::<f32>::zeroed(pixels);
         let mut stereo_audio = AlignedBuffer::<f32>::zeroed(inputs.audio_frames * 2);
         let mut translated_spirv_words = 0usize;
 
@@ -549,6 +733,56 @@ impl DesktopRenderGraph {
                         }
                         Ok(())
                     })?;
+                }
+                ConsoleGpuCommand::TemporalAntiAlias { alpha } => {
+                    let a = alpha.clamp(0.0, 0.98);
+                    if a > 0.001 {
+                        let has_matching_hist = self
+                            .history_rgb
+                            .as_ref()
+                            .is_some_and(|(hw, hh, _)| *hw == inputs.width && *hh == inputs.height);
+                        if has_matching_hist {
+                            let (_, _, hist_planes) =
+                                self.history_rgb.as_mut().expect("checked matching history");
+                            telemetry.record("zero::taa_resolve", || -> Result<(), ZeroStatus> {
+                                for (plane, hist_p) in cur_rgb.iter_mut().zip(hist_planes.iter_mut())
+                                {
+                                    frame_warp(
+                                        inputs.height,
+                                        inputs.width,
+                                        1.0,
+                                        hist_p,
+                                        &inputs.motion_vx,
+                                        &inputs.motion_vy,
+                                        &mut warped_hist,
+                                    )?;
+                                    taa_resolve(
+                                        inputs.height,
+                                        inputs.width,
+                                        a,
+                                        plane,
+                                        &warped_hist,
+                                        &inputs.motion_vx,
+                                        &inputs.motion_vy,
+                                        &mut scratch,
+                                    )?;
+                                    plane.copy_from_slice(&scratch);
+                                    hist_p.copy_from_slice(&scratch);
+                                }
+                                Ok(())
+                            })?;
+                        } else {
+                            self.history_rgb = Some((
+                                inputs.width,
+                                inputs.height,
+                                [
+                                    AlignedBuffer::from_slice(&cur_rgb[0]),
+                                    AlignedBuffer::from_slice(&cur_rgb[1]),
+                                    AlignedBuffer::from_slice(&cur_rgb[2]),
+                                ],
+                            ));
+                        }
+                    }
                 }
                 ConsoleGpuCommand::ContrastAdaptiveSharpen { sharpness } => {
                     telemetry.record("zero::cas_sharpen", || -> Result<(), ZeroStatus> {
@@ -636,6 +870,7 @@ mod tests {
             ConsoleGpuCommand::UntileHdrSurface,
             ConsoleGpuCommand::TonemapHdr { exposure: 1.15 },
             ConsoleGpuCommand::AsyncFrameWarp { dt: 0.5 },
+            ConsoleGpuCommand::TemporalAntiAlias { alpha: 0.75 },
             ConsoleGpuCommand::ContrastAdaptiveSharpen { sharpness: 0.65 },
             ConsoleGpuCommand::MixSpatialAudio {
                 master_gain: 1.0,
@@ -663,32 +898,14 @@ mod tests {
     #[test]
     fn test_3d_zbuffer_occlusion_and_camera_motion_vectors() {
         let near_red = [
-            Vertex3D {
-                pos: [-1.5, -1.5, 3.0],
-                color_hdr: [5.0, 0.1, 0.1],
-            },
-            Vertex3D {
-                pos: [1.5, -1.5, 3.0],
-                color_hdr: [5.0, 0.1, 0.1],
-            },
-            Vertex3D {
-                pos: [0.0, 1.5, 3.0],
-                color_hdr: [5.0, 0.1, 0.1],
-            },
+            Vertex3D::solid([-1.5, -1.5, 3.0], [5.0, 0.1, 0.1]),
+            Vertex3D::solid([1.5, -1.5, 3.0], [5.0, 0.1, 0.1]),
+            Vertex3D::solid([0.0, 1.5, 3.0], [5.0, 0.1, 0.1]),
         ];
         let far_blue = [
-            Vertex3D {
-                pos: [-2.0, -2.0, 7.0],
-                color_hdr: [0.1, 0.1, 5.0],
-            },
-            Vertex3D {
-                pos: [2.0, -2.0, 7.0],
-                color_hdr: [0.1, 0.1, 5.0],
-            },
-            Vertex3D {
-                pos: [0.0, 2.0, 7.0],
-                color_hdr: [0.1, 0.1, 5.0],
-            },
+            Vertex3D::solid([-2.0, -2.0, 7.0], [0.1, 0.1, 5.0]),
+            Vertex3D::solid([2.0, -2.0, 7.0], [0.1, 0.1, 5.0]),
+            Vertex3D::solid([0.0, 2.0, 7.0], [0.1, 0.1, 5.0]),
         ];
         let cam = Camera3D {
             eye: [0.0, 0.0, 0.0],
@@ -697,11 +914,7 @@ mod tests {
             roll: 0.0,
             fov_y_rad: 1.0,
         };
-        let prev_cam = Camera3D {
-            yaw: 0.0,
-            ..cam
-        };
-        // Submit far_blue AFTER near_red to verify Z-buffer keeps near_red in front!
+        let prev_cam = Camera3D { yaw: 0.0, ..cam };
         let desc = Scene3DDesc {
             width: 64,
             height: 64,
@@ -734,6 +947,7 @@ mod tests {
                     ConsoleGpuCommand::UntileHdrSurface,
                     ConsoleGpuCommand::TonemapHdr { exposure: 1.1 },
                     ConsoleGpuCommand::AsyncFrameWarp { dt: 0.5 },
+                    ConsoleGpuCommand::TemporalAntiAlias { alpha: 0.75 },
                     ConsoleGpuCommand::ContrastAdaptiveSharpen { sharpness: 0.5 },
                     ConsoleGpuCommand::MixSpatialAudio {
                         master_gain: 1.0,
@@ -743,8 +957,40 @@ mod tests {
                 ],
             )
             .expect("3d render");
-        // Center pixel (32, 32) must be dominated by near_red (R >> B), proving Z-buffer occlusion!
         let center_off = (32 * 64 + 32) * 3;
         assert!(out.rgb8_pixels[center_off] > out.rgb8_pixels[center_off + 2] + 80);
+    }
+
+    #[test]
+    fn test_3d_near_plane_clipping_and_perspective_uv_textures() {
+        // Triangle with 2 vertices BEHIND camera (z = -2.0) and 1 vertex ahead (z = +6.0):
+        // without near-plane clipping this triangle would vanish completely!
+        let cam = Camera3D {
+            eye: [0.0, 1.2, 0.0],
+            yaw: 0.0,
+            pitch: -0.10,
+            roll: 0.0,
+            fov_y_rad: 1.0,
+        };
+        let desc = Scene3DDesc {
+            width: 64,
+            height: 64,
+            sky_top_hdr: [0.02, 0.02, 0.04],
+            sky_horizon_hdr: [0.04, 0.04, 0.08],
+            ground_grid_hdr: [0.1, 0.2, 0.1],
+            camera: cam,
+            prev_camera: cam,
+            vertices: vec![
+                Vertex3D::textured([-2.0, 0.0, -2.0], [2.5, 2.5, 2.5], [0.0, 0.0], 3),
+                Vertex3D::textured([2.0, 0.0, -2.0], [2.5, 2.5, 2.5], [1.0, 0.0], 3),
+                Vertex3D::textured([0.0, 0.0, 6.0], [2.5, 2.5, 2.5], [0.5, 1.0], 3),
+            ],
+            triangles: vec![[0, 1, 2]],
+            wireframe_boost: 0.8,
+            audio_freq_hz: 330.0,
+            audio_chord_gain: 0.7,
+        };
+        let (_inp, tris_drawn) = rasterize_3d_scene(&desc, 128);
+        assert_eq!(tris_drawn, 1, "straddling near-plane triangle must clip to 1 visible triangle");
     }
 }

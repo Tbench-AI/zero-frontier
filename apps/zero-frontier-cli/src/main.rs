@@ -7,7 +7,7 @@ use zf_core::{ConsolePlatform, HostHardwareProfile, UnifiedPadState};
 use zf_cpu::{
     build_playable_playstation_elf64_game, build_playable_ps5_3d_game_elf64,
     build_playable_xbox_3d_game_pe64, build_playable_xbox_gdk_game_pe64, execute_guest_game_frame,
-    ConsoleSession,
+    ConsoleSession, ConsoleStateSnapshot,
 };
 use zf_gpu::{ConsoleGpuCommand, DesktopRenderGraph, GuestFrameInputs};
 use zf_hle::HleKernel;
@@ -18,11 +18,13 @@ use zf_zero_kernels::VERIFIED_KERNEL_CATALOG;
 
 fn print_usage() {
     println!(
-        "Zero-Frontier v0.3.0 — Clean-Room Multi-Console 3D Desktop Emulator Runtime (Rust + Tbench Zero)\n\
+        "Zero-Frontier v0.4.0 — Clean-Room Multi-Console 3D Desktop Emulator Runtime (Rust + Tbench Zero)\n\
          \n\
          USAGE:\n\
            zero-frontier ui [--port PORT] [--no-open]   (Launch 3D Desktop Emulator Studio GUI)\n\
-           zero-frontier run <rom-path> [--frames N] [--lx X] [--ly Y] [--btn MASK] [--dump-ppm <path>] [--json]\n\
+           zero-frontier run <rom-path> [--frames N] [--lx X] [--ly Y] [--btn MASK] [--taa ALPHA]\n\
+                             [--game-dir <dir>] [--load-state <in.zfsave>] [--save-state <out.zfsave>]\n\
+                             [--dump-ppm <path>] [--json]\n\
            zero-frontier doctor [--json]\n\
            zero-frontier kernels [--json]\n\
            zero-frontier inspect <executable-path> [--json]\n\
@@ -75,7 +77,7 @@ fn cmd_doctor(json: bool) -> i32 {
     let hw = HostHardwareProfile::detect();
     if json {
         println!(
-            "{{\n  \"status\": \"ok\",\n  \"version\": \"0.3.0\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"logical_cores\": {},\n  \"simd_tier\": \"{}\",\n  \"preferred_gpu_backend\": \"{}\",\n  \"verified_zero_kernels\": {},\n  \"enable_frame_warp\": {},\n  \"enable_cas_sharpen\": {}\n}}",
+            "{{\n  \"status\": \"ok\",\n  \"version\": \"0.4.0\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"logical_cores\": {},\n  \"simd_tier\": \"{}\",\n  \"preferred_gpu_backend\": \"{}\",\n  \"verified_zero_kernels\": {},\n  \"enable_frame_warp\": {},\n  \"enable_cas_sharpen\": {}\n}}",
             hw.os,
             hw.arch,
             hw.logical_cores,
@@ -86,7 +88,7 @@ fn cmd_doctor(json: bool) -> i32 {
             hw.enable_cas_sharpen
         );
     } else {
-        println!("Zero-Frontier v0.3.0 Host Doctor");
+        println!("Zero-Frontier v0.4.0 Host Doctor");
         println!("  OS / Arch            : {} / {}", hw.os, hw.arch);
         println!("  Logical CPU Cores    : {}", hw.logical_cores);
         println!("  SIMD Tier            : {}", hw.simd_tier);
@@ -95,7 +97,7 @@ fn cmd_doctor(json: bool) -> i32 {
             hw.preferred_gpu_backend.zero_target_id()
         );
         println!(
-            "  Verified Zero Kernels: {} (Z3-proved across CUDA, ROCm, Metal, Vulkan SPIR-V, C11)",
+            "  Verified Zero Kernels: {} (36/36 Z3 proofs across CUDA, ROCm, Metal, Vulkan SPIR-V, C11)",
             VERIFIED_KERNEL_CATALOG.len()
         );
         println!("  Auto Frame Warp      : {}", hw.enable_frame_warp);
@@ -126,7 +128,7 @@ fn cmd_kernels(json: bool) -> i32 {
         }
         println!("]");
     } else {
-        println!("Z3-Verified Tbench Zero Console-to-Desktop GPU Kernels:");
+        println!("36/36 Z3-Verified Tbench Zero Console-to-Desktop GPU Kernels:");
         for k in VERIFIED_KERNEL_CATALOG {
             println!(
                 "  - {:<18} | {} (Vulkan={}B, Metal={}B, CUDA={}B, HIP={}B)",
@@ -226,6 +228,10 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
     let mut lx = 0.0f32;
     let mut ly = 0.0f32;
     let mut btn = 0u32;
+    let mut taa_alpha = 0.72f32;
+    let mut game_dir = ".".to_string();
+    let mut load_state_path: Option<String> = None;
+    let mut save_state_path: Option<String> = None;
     let mut dump_ppm: Option<String> = None;
     let mut json = false;
 
@@ -246,6 +252,22 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
             }
             "--btn" if i + 1 < args.len() => {
                 btn = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--taa" if i + 1 < args.len() => {
+                taa_alpha = args[i + 1].parse().unwrap_or(0.72);
+                i += 2;
+            }
+            "--game-dir" if i + 1 < args.len() => {
+                game_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--load-state" if i + 1 < args.len() => {
+                load_state_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--save-state" if i + 1 < args.len() => {
+                save_state_path = Some(args[i + 1].clone());
                 i += 2;
             }
             "--dump-ppm" if i + 1 < args.len() => {
@@ -270,7 +292,7 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
         }
     };
 
-    let mut session = match ConsoleSession::from_rom_bytes(bytes) {
+    let mut session = match ConsoleSession::from_rom_bytes_with_root(bytes, &game_dir) {
         Ok(s) => s,
         Err(e) => {
             if json {
@@ -282,6 +304,24 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
         }
     };
 
+    if let Some(ref lp) = load_state_path {
+        let raw_snap = match fs::read(lp) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: failed reading `.zfsave` `{lp}`: {e}");
+                return 2;
+            }
+        };
+        let snap = match ConsoleStateSnapshot::from_zfsave_bytes(&raw_snap) {
+            Ok(s) => s,
+            Err(msg) => {
+                eprintln!("error: corrupt `.zfsave` `{lp}`: {msg}");
+                return 2;
+            }
+        };
+        session.load_state(&snap);
+    }
+
     let pad = UnifiedPadState {
         buttons_mask: btn,
         left_stick: (lx, ly),
@@ -291,7 +331,7 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
     let mut total_inst = 0u64;
     let mut last_result = None;
     for _ in 0..frames {
-        match session.step_frame(pad, 1.25, 0.5, 0.65) {
+        match session.step_frame_with_options(pad, 1.25, 0.5, taa_alpha, 0.65) {
             Ok((rep, frame)) => {
                 total_inst += rep.instructions_executed;
                 last_result = Some((rep, frame));
@@ -300,6 +340,14 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
                 eprintln!("error: guest x86_64 execution trapped on `{rom_path}`: {e:?}");
                 return 1;
             }
+        }
+    }
+
+    if let Some(ref sp) = save_state_path {
+        let blob = session.save_state().to_zfsave_bytes();
+        if let Err(e) = fs::write(sp, blob) {
+            eprintln!("error: failed writing `.zfsave` `{sp}`: {e}");
+            return 2;
         }
     }
 
@@ -313,12 +361,13 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
 
     if json {
         println!(
-            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"frames_executed\": {},\n  \"total_instructions\": {},\n  \"last_frame_instructions\": {},\n  \"hle_calls_dispatched\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
+            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"frames_executed\": {},\n  \"total_instructions\": {},\n  \"last_frame_instructions\": {},\n  \"hle_calls_dispatched\": {},\n  \"vfs_ops_count\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
             rep.platform,
             rep.frame_number,
             total_inst,
             rep.instructions_executed,
             rep.hle_calls_dispatched,
+            rep.vfs_ops_count,
             rep.triangles_3d,
             rep.score,
             rep.player_pos.0,
@@ -331,8 +380,9 @@ fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
     } else {
         println!("Zero-Frontier Persistent Console VM Run Complete: {rom_path}");
         println!("  Platform             : {}", rep.platform);
-        println!("  Frames Executed      : {}", rep.frame_number);
+        println!("  VM Frame Number      : {}", rep.frame_number);
         println!("  Total x86_64/SSE2    : {} instructions", total_inst);
+        println!("  Sandboxed VFS Ops    : {}", rep.vfs_ops_count);
         println!("  3D Triangles Drawn   : {}", rep.triangles_3d);
         println!("  Game Score           : {}", rep.score);
         println!("  Resolution           : {}x{}", frame.width, frame.height);
@@ -416,10 +466,11 @@ fn cmd_play_test(args: &[String]) -> i32 {
 
     if json {
         println!(
-            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"instructions_executed\": {},\n  \"hle_calls_dispatched\": {},\n  \"exit_rax\": {},\n  \"frame_number\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
+            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"instructions_executed\": {},\n  \"hle_calls_dispatched\": {},\n  \"vfs_ops_count\": {},\n  \"exit_rax\": {},\n  \"frame_number\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
             rep.platform,
             rep.instructions_executed,
             rep.hle_calls_dispatched,
+            rep.vfs_ops_count,
             rep.exit_rax,
             rep.frame_number,
             rep.triangles_3d,
@@ -437,8 +488,12 @@ fn cmd_play_test(args: &[String]) -> i32 {
         println!("  Entry Point VA       : 0x{:016x}", rep.entry_point_va);
         println!("  x86_64 Instructions  : {}", rep.instructions_executed);
         println!("  HLE OS/GPU Dispatches: {}", rep.hle_calls_dispatched);
+        println!("  Sandboxed VFS Ops    : {}", rep.vfs_ops_count);
         println!("  3D Triangles Drawn   : {}", rep.triangles_3d);
-        println!("  HUD / Sprite Pos     : ({}, {})", rep.player_pos.0, rep.player_pos.1);
+        println!(
+            "  HUD / Sprite Pos     : ({}, {})",
+            rep.player_pos.0, rep.player_pos.1
+        );
         println!("  Framebuffer SHA-256  : {}", frame.frame_sha256);
     }
     0
@@ -446,8 +501,8 @@ fn cmd_play_test(args: &[String]) -> i32 {
 
 fn cmd_run_demo(args: &[String]) -> i32 {
     let mut platform = ConsolePlatform::XboxSeriesGdk;
-    let mut width = 128usize;
-    let mut height = 72usize;
+    let mut width = 160usize;
+    let mut height = 96usize;
     let mut dump_ppm: Option<String> = None;
     let mut json = false;
 
@@ -467,11 +522,11 @@ fn cmd_run_demo(args: &[String]) -> i32 {
                 i += 2;
             }
             "--width" if i + 1 < args.len() => {
-                width = args[i + 1].parse().unwrap_or(128);
+                width = args[i + 1].parse().unwrap_or(160);
                 i += 2;
             }
             "--height" if i + 1 < args.len() => {
-                height = args[i + 1].parse().unwrap_or(72);
+                height = args[i + 1].parse().unwrap_or(96);
                 i += 2;
             }
             "--dump-ppm" if i + 1 < args.len() => {
@@ -489,7 +544,9 @@ fn cmd_run_demo(args: &[String]) -> i32 {
     }
 
     if width < 16 || height < 16 || (width & 7) != 0 || (height & 7) != 0 {
-        eprintln!("error: width and height must be >= 16 and multiples of 8 (console 8x8 tile size)");
+        eprintln!(
+            "error: width and height must be >= 16 and multiples of 8 (console 8x8 tile size)"
+        );
         return 2;
     }
 
@@ -505,14 +562,12 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         .expect("W^X segment map");
 
     let regs = GuestRegsX64::default();
-    let call_frame = CanonicalCallFrame::from_guest_call(
-        CallingConvention::for_platform(platform),
-        &regs,
-        &[],
-    );
+    let call_frame =
+        CanonicalCallFrame::from_guest_call(CallingConvention::for_platform(platform), &regs, &[]);
     match platform {
         ConsolePlatform::XboxSeriesGdk => {
-            let _ = hle.dispatch_import("xgameruntime.dll", "XGameRuntimeInitialize", &call_frame);
+            let _ =
+                hle.dispatch_import("xgameruntime.dll", "XGameRuntimeInitialize", &call_frame);
             let _ = hle.dispatch_import("d3d12_xs.dll", "D3D12CreateDevice", &call_frame);
         }
         _ => {
@@ -537,6 +592,7 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         ConsoleGpuCommand::UntileHdrSurface,
         ConsoleGpuCommand::TonemapHdr { exposure: 1.15 },
         ConsoleGpuCommand::AsyncFrameWarp { dt: 0.5 },
+        ConsoleGpuCommand::TemporalAntiAlias { alpha: 0.72 },
         ConsoleGpuCommand::ContrastAdaptiveSharpen { sharpness: 0.65 },
         ConsoleGpuCommand::MixSpatialAudio {
             master_gain: 1.05,
@@ -577,14 +633,20 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         println!("Zero-Frontier Clean-Room Frame Pipeline Complete");
         println!("  Guest Platform       : {}", platform);
         println!("  W^X Mapped Segments  : {}", mapped_segments);
-        println!("  Output Resolution    : {}x{}", rendered.width, rendered.height);
+        println!(
+            "  Output Resolution    : {}x{}",
+            rendered.width, rendered.height
+        );
         println!(
             "  Translated SPIR-V    : {} words (SPIR-V 1.3)",
             rendered.translated_spirv_words
         );
         println!("  Framebuffer SHA-256  : {}", rendered.frame_sha256);
         println!("  Stereo Audio SHA-256 : {}", rendered.audio_sha256);
-        println!("  Pipeline Total Time  : {} us", rendered.telemetry.total_us());
+        println!(
+            "  Pipeline Total Time  : {} us",
+            rendered.telemetry.total_us()
+        );
     }
     0
 }
@@ -592,7 +654,6 @@ fn cmd_run_demo(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        // Double-clicking zero-frontier.exe on desktop launches the 3D Emulator Studio GUI!
         let code = cmd_ui(&[]);
         if code != 0 {
             process::exit(code);

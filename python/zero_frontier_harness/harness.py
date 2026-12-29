@@ -12,6 +12,7 @@ EXPECTED_KERNELS: tuple[str, ...] = (
     "hdr_tonemap_pq",
     "cas_sharpen",
     "frame_warp",
+    "taa_resolve",
     "audio_spatial_mix",
 )
 
@@ -160,6 +161,50 @@ def ref_frame_warp(
                 out[y][x] = min(max(pred, mn), mx)
             else:
                 out[y][x] = c
+    return out
+
+
+def ref_taa_resolve(
+    alpha: float,
+    curr_frame: list[list[float]],
+    history_frame: list[list[float]],
+    mv_x: list[list[float]],
+    mv_y: list[list[float]],
+) -> list[list[float]]:
+    """Reference 9-tap soft-AABB neighborhood-clamped Temporal Anti-Aliasing."""
+    h = len(curr_frame)
+    w = len(curr_frame[0])
+    out = [[0.0] * w for _ in range(h)]
+    a = float(alpha)
+    for y in range(h):
+        for x in range(w):
+            c = min(max(float(curr_frame[y][x]), 0.0), 1.0)
+            h_raw = min(max(float(history_frame[y][x]), 0.0), 1.0)
+            if 0 < x < w - 1 and 0 < y < h - 1:
+                n = min(max(float(curr_frame[y - 1][x]), 0.0), 1.0)
+                s = min(max(float(curr_frame[y + 1][x]), 0.0), 1.0)
+                wv = min(max(float(curr_frame[y][x - 1]), 0.0), 1.0)
+                e = min(max(float(curr_frame[y][x + 1]), 0.0), 1.0)
+                nw = min(max(float(curr_frame[y - 1][x - 1]), 0.0), 1.0)
+                ne = min(max(float(curr_frame[y - 1][x + 1]), 0.0), 1.0)
+                sw = min(max(float(curr_frame[y + 1][x - 1]), 0.0), 1.0)
+                se = min(max(float(curr_frame[y + 1][x + 1]), 0.0), 1.0)
+                mn_cross = min(c, n, s, wv, e)
+                mx_cross = max(c, n, s, wv, e)
+                mn_box = min(mn_cross, nw, ne, sw, se)
+                mx_box = max(mx_cross, nw, ne, sw, se)
+                mn = 0.5 * (mn_cross + mn_box)
+                mx = 0.5 * (mx_cross + mx_box)
+                h_clamped = min(max(h_raw, mn), mx)
+                vx = float(mv_x[y][x])
+                vy = float(mv_y[y][x])
+                speed2 = max(vx * vx + vy * vy, 0.0)
+                eff_alpha = a / (1.0 + 0.15 * speed2)
+                blended = (1.0 - eff_alpha) * c + eff_alpha * h_clamped
+                out[y][x] = min(max(blended, 0.0), 1.0)
+            else:
+                ba = 0.5 * a
+                out[y][x] = min(max((1.0 - ba) * c + ba * h_raw, 0.0), 1.0)
     return out
 
 

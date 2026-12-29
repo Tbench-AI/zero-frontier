@@ -8,6 +8,7 @@ from .harness import (
     ref_cas_sharpen,
     ref_frame_warp,
     ref_hdr_tonemap_pq,
+    ref_taa_resolve,
     ref_untile_sw4kb,
 )
 
@@ -19,5 +20,6 @@ __all__ = [
     "ref_cas_sharpen",
     "ref_frame_warp",
     "ref_hdr_tonemap_pq",
+    "ref_taa_resolve",
     "ref_untile_sw4kb",
 ]

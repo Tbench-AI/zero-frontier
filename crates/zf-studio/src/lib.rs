@@ -1,13 +1,15 @@
-//! `zf-studio`: Zero-Frontier v0.3.0 Desktop Emulator Studio GUI & Stateful Console VM Server.
+//! `zf-studio`: Zero-Frontier v0.4.0 Desktop Emulator Studio GUI & Stateful Console VM Server.
 //!
 //! Provides a zero-dependency native desktop launcher window (`msedge --app=...` / `chrome --app=...`
 //! or system browser) backed by an embedded pure-Rust HTTP & binary RGB24 framebuffer streaming
 //! engine. Holds persistent multi-frame `ConsoleSession` virtual machines supporting:
-//! - Widescreen `128x72` 3D depth-buffered (`Z-buffer`) Xbox Series GDK (`PE32+`) & PS5 (`ELF64`) titles
-//! - Classic `64x40` 2D Xbox Series & PlayStation 4/5 homebrew titles
+//! - Widescreen `160x96` UV-textured 3D (`ZFTX`), near-plane clipped, depth-buffered (`Z-buffer`)
+//!   Xbox Series GDK (`PE32+`) & PS5 (`ELF64`) titles
+//! - 36/36 Z3-proved Tbench Zero GPU kernels including FSR2/PSSR-style `taa_resolve`
+//! - Portable `.zfsave` binary Save-State file export/import + instant `F5` / `F9` RAM snapshots
+//! - One-click PNG Screenshot capture directly from the live Studio viewport
 //! - Loading & booting external unencrypted `.exe` / `.elf` ROM files directly in the GUI
-//! - Deterministic Save State / Load State / Hard Reset snapshots
-//! - Live `x86_64` + `SSE2` (`XMM0..XMM15`) & 3D triangle rasterizer telemetry + WebAudio synth
+//! - Live `x86_64` + `SSE2` (`XMM0..XMM15`), VFS I/O & 3D triangle rasterizer telemetry + WebAudio synth
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -28,19 +30,19 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>Zero-Frontier v0.3.0 — Multi-Console 3D Desktop Emulator Studio</title>
+<title>Zero-Frontier v0.4.0 — Multi-Console 3D Desktop Emulator Studio</title>
 <style>
   :root {
     --bg: #070b13; --panel: #0f172a; --border: #1e293b;
     --accent: #10b981; --ps: #3b82f6; --amber: #f59e0b; --text: #f3f4f6; --muted: #94a3b8;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
-  body { background: var(--bg); color: var(--text); display: grid; grid-template-columns: 320px 1fr; height: 100vh; overflow: hidden; }
-  aside { background: var(--panel); border-right: 1px solid var(--border); padding: 16px; display: flex; flex-direction: column; gap: 11px; overflow-y: auto; }
+  body { background: var(--bg); color: var(--text); display: grid; grid-template-columns: 332px 1fr; height: 100vh; overflow: hidden; }
+  aside { background: var(--panel); border-right: 1px solid var(--border); padding: 15px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
   .brand { font-size: 17px; font-weight: 800; letter-spacing: 0.4px; display: flex; align-items: center; gap: 8px; }
   .badge { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: rgba(16,185,129,0.18); color: #34d399; font-weight: 700; }
-  .sec-title { font-size: 10px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-top: 4px; font-weight: 700; }
-  .card { background: #090e1a; border: 1px solid var(--border); border-radius: 9px; padding: 10px 11px; cursor: pointer; transition: 0.14s; }
+  .sec-title { font-size: 10px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); margin-top: 3px; font-weight: 700; }
+  .card { background: #090e1a; border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; cursor: pointer; transition: 0.14s; }
   .card:hover { border-color: #334155; }
   .card.active-xbox { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .card.active-ps { border-color: var(--ps); box-shadow: 0 0 0 1px var(--ps); }
@@ -49,30 +51,30 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   .tag3d { font-size: 9px; padding: 1px 5px; border-radius: 4px; background: rgba(16,185,129,0.2); color: #6ee7b7; }
   .tag3d.ps { background: rgba(59,130,246,0.22); color: #93c5fd; }
   .card p { font-size: 10.5px; color: var(--muted); line-height: 1.35; }
-  .ctrl-row { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
+  .ctrl-row { display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
   .ctrl-row input[type=range] { width: 100%; accent-color: var(--accent); }
-  .btn { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 7px; padding: 7px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: 0.12s; }
+  .btn { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 7px; padding: 6px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: 0.12s; }
   .btn:hover { background: #334155; }
   .btn.primary { background: var(--accent); color: #04130d; border-color: var(--accent); }
   .btn.amber { background: rgba(245,158,11,0.18); color: #fcd34d; border-color: #d97706; }
   .rom-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-  main { display: flex; flex-direction: column; padding: 14px 18px; gap: 11px; overflow-y: auto; }
-  .topbar { display: flex; justify-content: space-between; align-items: center; background: var(--panel); border: 1px solid var(--border); padding: 9px 14px; border-radius: 10px; font-size: 11.5px; flex-wrap: wrap; gap: 8px; }
-  .toolbar { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
-  .metrics { display: flex; gap: 14px; color: #cbd5e1; font-family: ui-monospace, monospace; font-size: 11.5px; }
+  main { display: flex; flex-direction: column; padding: 13px 17px; gap: 10px; overflow-y: auto; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; background: var(--panel); border: 1px solid var(--border); padding: 8px 13px; border-radius: 10px; font-size: 11.5px; flex-wrap: wrap; gap: 8px; }
+  .toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .metrics { display: flex; gap: 13px; color: #cbd5e1; font-family: ui-monospace, monospace; font-size: 11.5px; }
   .metrics span b { color: #34d399; }
   .viewport-wrap { position: relative; background: #03060c; border: 1px solid var(--border); border-radius: 12px; display: flex; align-items: center; justify-content: center; flex: 1; min-height: 360px; overflow: hidden; }
-  canvas { width: 100%; height: 100%; max-width: 960px; max-height: 540px; image-rendering: pixelated; border-radius: 6px; }
+  canvas { width: 100%; height: 100%; max-width: 980px; max-height: 588px; image-rendering: pixelated; border-radius: 6px; }
   .hud-pill { position: absolute; top: 10px; left: 10px; background: rgba(7,11,19,0.84); border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px; font-size: 11px; font-family: ui-monospace, monospace; line-height: 1.45; }
   .toast-pill { position: absolute; top: 10px; right: 10px; background: rgba(16,185,129,0.18); border: 1px solid var(--accent); color: #6ee7b7; border-radius: 8px; padding: 6px 11px; font-size: 11px; font-family: ui-monospace, monospace; display: none; }
-  .bottom-grid { display: grid; grid-template-columns: 1fr 1.2fr; gap: 12px; }
+  .bottom-grid { display: grid; grid-template-columns: 1fr 1.25fr; gap: 12px; }
   .box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; font-size: 11.5px; }
   .box h3 { font-size: 11px; text-transform: uppercase; color: var(--muted); margin-bottom: 7px; letter-spacing: 0.6px; }
-  pre { background: #050811; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11px; color: #a7f3d0; max-height: 128px; overflow: auto; font-family: ui-monospace, monospace; white-space: pre-wrap; }
+  pre { background: #050811; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11px; color: #a7f3d0; max-height: 124px; overflow: auto; font-family: ui-monospace, monospace; white-space: pre-wrap; }
   .pad-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
   .pad-btns button { width: 42px; height: 32px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #fff; font-weight: 700; cursor: pointer; user-select: none; }
   .pad-btns button:active { background: var(--accent); color: #000; }
-  .dbg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 7px; font-family: ui-monospace, monospace; font-size: 10.5px; }
+  .dbg-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 7px; font-family: ui-monospace, monospace; font-size: 10.5px; }
   .dbg-cell { background: #070b14; border: 1px solid var(--border); border-radius: 6px; padding: 5px 7px; }
   .dbg-cell span { color: var(--muted); display: block; font-size: 9.5px; }
   .dbg-cell b { color: #93c5fd; }
@@ -80,17 +82,17 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 </head>
 <body>
 <aside>
-  <div class="brand">ZERO-FRONTIER <span class="badge">v0.3.0 · 3D + Z3</span></div>
+  <div class="brand">ZERO-FRONTIER <span class="badge">v0.4.0 · 3D + TAA + 36/36 Z3</span></div>
   <div style="font-size:10.5px;color:var(--muted);">Clean-Room x86_64 + SSE2 Console VM &amp; Tbench Zero 3D Runtime</div>
 
-  <div class="sec-title">3D Widescreen Titles (SSE2 + Z-Buffer)</div>
+  <div class="sec-title">Textured 3D Widescreen Titles (ZFTX + TAA + VFS)</div>
   <div id="card-xbox-3d" class="card active-xbox" onclick="selectPlatform('xbox-3d')">
-    <h4>Xbox Series X|S — 3D Starfighter <span class="tag3d">3D PE32+</span></h4>
-    <p>Real x86_64 + SSE2 XMM flight physics, 3D portal gates, Z-buffer &amp; D3D12Submit3DScene (128x72 HDR).</p>
+    <h4>Xbox Series X|S — 3D Starfighter <span class="tag3d">ZFTX PE32+</span></h4>
+    <p>160x96 UV-textured 3D runway &amp; portals, near-plane clipper, VFS manifest I/O &amp; TAA (D3D12Submit3DScene).</p>
   </div>
   <div id="card-ps5-3d" class="card" onclick="selectPlatform('ps5-3d')">
-    <h4>PlayStation 5 — 3D Cyber Arena <span class="tag3d ps">3D ELF64</span></h4>
-    <p>Prospero ELF64 (SysV FreeBSD ABI) SSE2 3D starfighter calling scePadReadState &amp; sceAgcSubmit3DScene.</p>
+    <h4>PlayStation 5 — 3D Cyber Arena <span class="tag3d ps">ZFTX ELF64</span></h4>
+    <p>Prospero ELF64 (SysV FreeBSD ABI) UV-textured 3D starfighter, /app0 VFS syscalls &amp; sceAgcSubmit3DScene.</p>
   </div>
 
   <div class="sec-title">2D Tiled Homebrew &amp; Custom ROM Slot</div>
@@ -107,14 +109,19 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <p id="custom-desc">External unencrypted PE32+ / ELF64 executable running inside W^X sandbox.</p>
   </div>
 
-  <div class="sec-title">Load External ROM (.exe / .elf)</div>
+  <div class="sec-title">Load External ROM (.exe / .elf) &amp; .zfsave Files</div>
   <input id="file-in" type="file" style="font-size:10.5px;color:var(--muted);"/>
   <div class="rom-row">
     <button class="btn amber" onclick="loadAndBootRom()">Boot ROM</button>
     <button class="btn" onclick="inspectSelectedFile()">Inspect ABI</button>
   </div>
+  <input id="zfsave-in" type="file" accept=".zfsave" style="display:none;" onchange="uploadZfsaveFile(this)"/>
+  <div class="rom-row">
+    <button class="btn" onclick="exportZfsave()">Export .zfsave</button>
+    <button class="btn" onclick="document.getElementById('zfsave-in').click()">Import .zfsave</button>
+  </div>
 
-  <div class="sec-title">Z3-Verified Zero GPU Post-Processing</div>
+  <div class="sec-title">36/36 Z3-Verified Zero GPU Post-Processing</div>
   <div class="ctrl-row">
     <label>HDR10 ACES Exposure: <span id="lbl-exp">1.25</span></label>
     <input id="sl-exp" type="range" min="0.2" max="4.0" step="0.05" value="1.25"/>
@@ -122,6 +129,10 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   <div class="ctrl-row">
     <label>3D Motion Frame Warp (dt): <span id="lbl-dt">0.50</span></label>
     <input id="sl-dt" type="range" min="0.0" max="1.0" step="0.05" value="0.50"/>
+  </div>
+  <div class="ctrl-row">
+    <label>TAA Temporal Resolve (&alpha;): <span id="lbl-taa">0.72</span></label>
+    <input id="sl-taa" type="range" min="0.0" max="0.95" step="0.02" value="0.72"/>
   </div>
   <div class="ctrl-row">
     <label>CAS Spatial Sharpness: <span id="lbl-cas">0.65</span></label>
@@ -136,6 +147,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       <button class="btn" onclick="saveState()" title="Hotkey: F5">Save State (F5)</button>
       <button class="btn" onclick="loadState()" title="Hotkey: F9">Load State (F9)</button>
       <button class="btn" onclick="resetConsole()">Reset VM</button>
+      <button class="btn" onclick="savePngScreenshot()">PNG Shot</button>
       <button class="btn" onclick="toggleAudio()" id="btn-audio">Audio: OFF</button>
       <button class="btn" onclick="toggleFullscreen()">Fullscreen</button>
     </div>
@@ -149,9 +161,9 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   </div>
 
   <div class="viewport-wrap" id="vp-wrap">
-    <canvas id="screen" width="128" height="72"></canvas>
+    <canvas id="screen" width="160" height="96"></canvas>
     <div class="hud-pill" id="hud-overlay">
-      Booting clean-room x86_64 + SSE2 3D console VM...
+      Booting clean-room x86_64 + SSE2 ZFTX 3D console VM...
     </div>
     <div class="toast-pill" id="toast"></div>
   </div>
@@ -170,13 +182,14 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       </div>
     </div>
     <div class="box">
-      <h3>x86_64 + SSE2 Register &amp; Z3 Kernel Telemetry</h3>
+      <h3>x86_64 + SSE2, Sandboxed VFS &amp; Z3 Kernel Telemetry</h3>
       <div class="dbg-grid">
         <div class="dbg-cell"><span>SSE2 XMM0[0..3]</span><b id="d-xmm">[0, 0, 0, 0]</b></div>
-        <div class="dbg-cell"><span>HLE Calls / W^X Pages</span><b id="d-hle">0 calls / 0</b></div>
-        <div class="dbg-cell"><span>Spatial Audio Pitch</span><b id="d-freq">329.6 Hz</b></div>
+        <div class="dbg-cell"><span>HLE Calls / W^X</span><b id="d-hle">0 calls / 0</b></div>
+        <div class="dbg-cell"><span>VFS File Ops</span><b id="d-vfs">0 ops</b></div>
+        <div class="dbg-cell"><span>Spatial Audio</span><b id="d-freq">329.6 Hz</b></div>
       </div>
-      <pre id="inspector-out">Loading 30/30 Z3-proved Tbench Zero GPU kernels...</pre>
+      <pre id="inspector-out">Loading 36/36 Z3-proved Tbench Zero GPU kernels...</pre>
     </div>
   </div>
 </main>
@@ -233,6 +246,29 @@ function toggleFullscreen() {
   const vp = document.getElementById('vp-wrap');
   if (!document.fullscreenElement) vp.requestFullscreen().catch(() => {});
   else document.exitFullscreen().catch(() => {});
+}
+
+function savePngScreenshot() {
+  const link = document.createElement('a');
+  link.download = `zero-frontier-${platform}-f${document.getElementById('m-frame').textContent}.png`;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+  showToast('Saved PNG Screenshot');
+}
+
+function exportZfsave() {
+  window.location.href = `/api/export-state?platform=${encodeURIComponent(platform)}`;
+  showToast(`Exported ${platform}.zfsave`);
+}
+
+async function uploadZfsaveFile(input) {
+  if (!input.files || !input.files[0]) return;
+  const buf = await input.files[0].arrayBuffer();
+  const r = await fetch(`/api/import-state?platform=${encodeURIComponent(platform)}`, { method: 'POST', body: buf });
+  const d = await r.json();
+  if (d.status === 'ok') showToast(`Imported .zfsave -> Frame #${d.restored_frame}`);
+  else showToast(d.error || 'Invalid .zfsave file');
+  input.value = '';
 }
 
 function toggleAudio() {
@@ -330,7 +366,7 @@ async function loadDoctor() {
   const kr = await fetch('/api/kernels');
   const kl = await kr.json();
   document.getElementById('inspector-out').textContent =
-    "30/30 Z3-Proved Tbench Zero GPU Kernels Active:\n" +
+    "36/36 Z3-Proved Tbench Zero GPU Kernels Active:\n" +
     kl.map(k => `• ${k.name}: ${k.summary}`).join("\n");
 }
 
@@ -338,18 +374,20 @@ async function tick() {
   if (running) {
     const exp = document.getElementById('sl-exp').value;
     const dt = document.getElementById('sl-dt').value;
+    const taa = document.getElementById('sl-taa').value;
     const cas = document.getElementById('sl-cas').value;
     document.getElementById('lbl-exp').textContent = Number(exp).toFixed(2);
     document.getElementById('lbl-dt').textContent = Number(dt).toFixed(2);
+    document.getElementById('lbl-taa').textContent = Number(taa).toFixed(2);
     document.getElementById('lbl-cas').textContent = Number(cas).toFixed(2);
 
     const c = readControls();
     try {
-      const url = `/api/frame?platform=${platform}&lx=${c.lx.toFixed(3)}&ly=${c.ly.toFixed(3)}&btn=${c.btn}&exp=${exp}&dt=${dt}&cas=${cas}`;
+      const url = `/api/frame?platform=${platform}&lx=${c.lx.toFixed(3)}&ly=${c.ly.toFixed(3)}&btn=${c.btn}&exp=${exp}&dt=${dt}&taa=${taa}&cas=${cas}`;
       const res = await fetch(url);
       if (res.ok) {
-        const w = parseInt(res.headers.get('x-zf-w') || '128', 10);
-        const h = parseInt(res.headers.get('x-zf-h') || '72', 10);
+        const w = parseInt(res.headers.get('x-zf-w') || '160', 10);
+        const h = parseInt(res.headers.get('x-zf-h') || '96', 10);
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
@@ -377,9 +415,10 @@ async function tick() {
         document.getElementById('d-xmm').textContent = res.headers.get('x-zf-xmm0') || '[0,0,0,0]';
         document.getElementById('d-hle').textContent =
           `${res.headers.get('x-zf-hle') || '0'} calls / ${res.headers.get('x-zf-regions') || '0'} regs`;
+        document.getElementById('d-vfs').textContent = `${res.headers.get('x-zf-vfs') || '0'} ops`;
         document.getElementById('d-freq').textContent = `${freq.toFixed(1)} Hz`;
         document.getElementById('hud-overlay').innerHTML =
-          `Target   : ${res.headers.get('x-zf-plat')} (${w}x${h} HDR -> Zero Pipeline)<br/>` +
+          `Target   : ${res.headers.get('x-zf-plat')} (${w}x${h} ZFTX HDR + TAA -> Zero Pipeline)<br/>` +
           `Coords   : HUD ${res.headers.get('x-zf-pos')} | SHA ${(res.headers.get('x-zf-sha') || '').slice(0, 18)}...<br/>` +
           `Controls : WASD / Arrows (Steer 3D) · Space (Afterburner) · F5 Save · F9 Load`;
       }
@@ -443,13 +482,13 @@ impl StudioVm {
     }
 }
 
-/// Starts the Zero-Frontier v0.3.0 Desktop Emulator Studio local backend and launches the desktop app window.
+/// Starts the Zero-Frontier v0.4.0 Desktop Emulator Studio local backend and launches the desktop app window.
 pub fn run_desktop_studio(cfg: StudioConfig) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", cfg.port))?;
     let bound_port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{bound_port}");
 
-    println!("Zero-Frontier v0.3.0 Desktop Emulator Studio listening on {url}");
+    println!("Zero-Frontier v0.4.0 Desktop Emulator Studio listening on {url}");
     if cfg.open_window {
         launch_native_app_window(&url);
     }
@@ -480,7 +519,7 @@ fn launch_native_app_window(url: &str) {
             if std::path::Path::new(ep).is_file() {
                 let app_arg = format!("--app={url}");
                 let _ = Command::new(ep)
-                    .args([app_arg.as_str(), "--window-size=1240,800"])
+                    .args([app_arg.as_str(), "--window-size=1280,820"])
                     .spawn();
                 return;
             }
@@ -545,7 +584,7 @@ fn read_http_body(
         })
         .unwrap_or(0);
     let mut body = initial.to_vec();
-    while body.len() < content_len && body.len() < 8 * 1024 * 1024 {
+    while body.len() < content_len && body.len() < 16 * 1024 * 1024 {
         let mut chunk = [0u8; 8192];
         let r = sock.read(&mut chunk)?;
         if r == 0 {
@@ -589,7 +628,7 @@ fn handle_connection(sock: &mut std::net::TcpStream, vm: &mut StudioVm) -> std::
             let hw = HostHardwareProfile::detect();
             let custom_str = vm.custom_rom_name.as_deref().unwrap_or("");
             let body = format!(
-                "{{\"version\":\"0.3.0\",\"os\":\"{}\",\"arch\":\"{}\",\"simd_tier\":\"{}\",\"preferred_gpu_backend\":\"{}\",\"verified_zero_kernels\":{},\"custom_rom\":\"{}\"}}",
+                "{{\"version\":\"0.4.0\",\"os\":\"{}\",\"arch\":\"{}\",\"simd_tier\":\"{}\",\"preferred_gpu_backend\":\"{}\",\"verified_zero_kernels\":{},\"custom_rom\":\"{}\"}}",
                 hw.os,
                 hw.arch,
                 hw.simd_tier,
@@ -617,6 +656,7 @@ fn handle_connection(sock: &mut std::net::TcpStream, vm: &mut StudioVm) -> std::
             let btn = parse_query_f32(query, "btn", 0.0) as u32;
             let exp = parse_query_f32(query, "exp", 1.25);
             let dt = parse_query_f32(query, "dt", 0.5);
+            let taa = parse_query_f32(query, "taa", 0.72);
             let cas = parse_query_f32(query, "cas", 0.65);
 
             let slot_key = if vm.sessions.contains_key(plat) {
@@ -640,12 +680,13 @@ fn handle_connection(sock: &mut std::net::TcpStream, vm: &mut StudioVm) -> std::
             };
 
             let sess = vm.sessions.get_mut(slot_key).expect("session slot present");
-            match sess.step_frame(pad, exp, dt, cas) {
+            match sess.step_frame_with_options(pad, exp, dt, taa, cas) {
                 Ok((rep, frame)) => {
                     let h_w = frame.width.to_string();
                     let h_h = frame.height.to_string();
                     let h_inst = rep.instructions_executed.to_string();
                     let h_hle = rep.hle_calls_dispatched.to_string();
+                    let h_vfs = rep.vfs_ops_count.to_string();
                     let h_us = frame.telemetry.total_us().to_string();
                     let h_pos = format!("({},{})", rep.player_pos.0, rep.player_pos.1);
                     let h_frame = rep.frame_number.to_string();
@@ -663,6 +704,7 @@ fn handle_connection(sock: &mut std::net::TcpStream, vm: &mut StudioVm) -> std::
                         ("x-zf-h", h_h.as_str()),
                         ("x-zf-inst", h_inst.as_str()),
                         ("x-zf-hle", h_hle.as_str()),
+                        ("x-zf-vfs", h_vfs.as_str()),
                         ("x-zf-us", h_us.as_str()),
                         ("x-zf-pos", h_pos.as_str()),
                         ("x-zf-frame", h_frame.as_str()),
@@ -742,6 +784,62 @@ fn handle_connection(sock: &mut std::net::TcpStream, vm: &mut StudioVm) -> std::
                 snap.frame_number
             );
             write_http(sock, "200 OK", "application/json", &[], body.as_bytes())
+        }
+        ("GET", "/api/export-state") => {
+            let plat = parse_query_str(query, "platform", "xbox-3d");
+            let Some(sess) = vm.sessions.get(plat) else {
+                return write_http(
+                    sock,
+                    "404 Not Found",
+                    "text/plain",
+                    &[],
+                    b"unknown platform slot",
+                );
+            };
+            let snap = sess.save_state();
+            let blob = snap.to_zfsave_bytes();
+            let disp = format!("attachment; filename=\"{plat}-f{}.zfsave\"", snap.frame_number);
+            let extra = [("Content-Disposition", disp.as_str())];
+            write_http(sock, "200 OK", "application/octet-stream", &extra, &blob)
+        }
+        ("POST", "/api/import-state") => {
+            let plat = parse_query_str(query, "platform", "xbox-3d");
+            let body = read_http_body(sock, &req_head, &buf[header_end..n])?;
+            let Some(sess) = vm.sessions.get_mut(plat) else {
+                return write_http(
+                    sock,
+                    "404 Not Found",
+                    "application/json",
+                    &[],
+                    b"{\"status\":\"error\",\"error\":\"unknown platform slot\"}",
+                );
+            };
+            match ConsoleStateSnapshot::from_zfsave_bytes(&body) {
+                Ok(snap) => {
+                    let fnum = snap.frame_number;
+                    sess.load_state(&snap);
+                    vm.saved_states.insert(plat.to_string(), snap);
+                    let resp = format!(
+                        "{{\"status\":\"ok\",\"platform\":\"{}\",\"restored_frame\":{}}}",
+                        escape_json_str(plat),
+                        fnum
+                    );
+                    write_http(sock, "200 OK", "application/json", &[], resp.as_bytes())
+                }
+                Err(msg) => {
+                    let resp = format!(
+                        "{{\"status\":\"error\",\"error\":\"{}\"}}",
+                        escape_json_str(msg)
+                    );
+                    write_http(
+                        sock,
+                        "400 Bad Request",
+                        "application/json",
+                        &[],
+                        resp.as_bytes(),
+                    )
+                }
+            }
         }
         ("POST", "/api/reset") => {
             let plat = parse_query_str(query, "platform", "xbox-3d");
@@ -876,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn test_studio_v03_3d_sessions_save_load_and_custom_rom() {
+    fn test_studio_v04_zftx_taa_zfsave_export_import_and_custom_rom() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -892,50 +990,50 @@ mod tests {
 
         thread::sleep(std::time::Duration::from_millis(40));
 
-        // 1. Frame 1 on widescreen 3D Xbox Series X|S Starfighter (128x72 RGB24 = 27648 bytes)
+        // 1. Frame 1 on widescreen 160x96 ZFTX Textured 3D Xbox Series X|S Starfighter
         let (h1, b1) = send_raw_http(
             port,
-            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1&taa=0.75 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &[],
         );
         assert!(h1.contains("200 OK"));
-        assert!(h1.contains("x-zf-w: 128"));
-        assert!(h1.contains("x-zf-h: 72"));
-        assert!(h1.contains("x-zf-frame: 1"));
-        assert_eq!(b1.len(), 128 * 72 * 3);
+        assert!(h1.contains("x-zf-w: 160"));
+        assert!(h1.contains("x-zf-h: 96"));
+        assert!(h1.contains("x-zf-vfs: 3"));
+        assert_eq!(b1.len(), 160 * 96 * 3);
 
-        // 2. Save state after frame 1
-        let (hs, bs) = send_raw_http(
+        // 2. Export binary `.zfsave` snapshot over HTTP after frame 1
+        let (he, zfsave_bytes) = send_raw_http(
             port,
-            "POST /api/save-state?platform=xbox-3d HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "GET /api/export-state?platform=xbox-3d HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &[],
         );
-        assert!(hs.contains("200 OK"));
-        assert!(String::from_utf8_lossy(&bs).contains("\"saved_frame\":1"));
+        assert!(he.contains("200 OK"));
+        assert!(zfsave_bytes.starts_with(b"ZFSAVE04"));
 
-        // 3. Step frame 2 and frame 3 (advancing 3D flight position)
+        // 3. Step frame 2 and frame 3 (advancing 3D flight position + TAA temporal history)
         let (_h2, b2) = send_raw_http(
             port,
-            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1&taa=0.75 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &[],
         );
         let (_h3, b3) = send_raw_http(
             port,
-            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1&taa=0.75 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &[],
         );
         assert_ne!(b2, b3);
 
-        // 4. Load state -> next identical step must deterministically match frame 2!
-        let (hl, _bl) = send_raw_http(
-            port,
-            "POST /api/load-state?platform=xbox-3d HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
-            &[],
+        // 4. Import `.zfsave` binary back -> next identical step must match frame 2 bit-for-bit!
+        let imp_req = format!(
+            "POST /api/import-state?platform=xbox-3d HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            zfsave_bytes.len()
         );
-        assert!(hl.contains("200 OK"));
+        let (hi, _bi) = send_raw_http(port, &imp_req, &zfsave_bytes);
+        assert!(hi.contains("200 OK"));
         let (h2_replay, b2_replay) = send_raw_http(
             port,
-            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /api/frame?platform=xbox-3d&lx=0.85&ly=-0.5&btn=1&taa=0.75 HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &[],
         );
         assert!(h2_replay.contains("x-zf-frame: 2"));
@@ -958,7 +1056,7 @@ mod tests {
         );
         assert!(hc.contains("200 OK"));
         assert!(hc.contains("x-zf-plat: playstation-prospero-ps5"));
-        assert_eq!(bc.len(), 128 * 72 * 3);
+        assert_eq!(bc.len(), 160 * 96 * 3);
 
         handle.join().unwrap();
     }
