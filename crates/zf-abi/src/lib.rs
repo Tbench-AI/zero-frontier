@@ -147,7 +147,8 @@ impl CanonicalCallFrame {
 pub fn emit_x64_thunk_stub(from: CallingConvention, to: CallingConvention, target_addr: u64) -> Vec<u8> {
     let mut code = Vec::with_capacity(32);
     match (from, to) {
-        (a, b) if a == b => {
+        (CallingConvention::MicrosoftX64, CallingConvention::MicrosoftX64)
+        | (CallingConvention::SystemVAmd64, CallingConvention::SystemVAmd64) => {
             // movabs rax, target_addr; jmp rax
             code.extend_from_slice(&[0x48, 0xB8]);
             code.extend_from_slice(&target_addr.to_le_bytes());
