@@ -51,6 +51,21 @@ pub enum HleError {
     UnimplementedImport(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct MemorySnapshot {
+    next_alloc_va: u64,
+    regions: BTreeMap<u64, MappedRegion>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HleStateSnapshot {
+    pub memory: MemorySnapshot,
+    pub video_flip_count: u64,
+    pub audio_frames_submitted: u64,
+    pub gdk_runtime_initialized: bool,
+    pub qpc_ticks: u64,
+}
+
 /// Deterministic guest virtual-address space manager with strict W^X enforcement.
 pub struct GuestMemoryArena {
     platform: ConsolePlatform,
@@ -204,6 +219,22 @@ impl GuestMemoryArena {
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }
+
+    pub fn total_mapped_bytes(&self) -> usize {
+        self.regions.values().map(|r| r.size).sum()
+    }
+
+    pub fn snapshot(&self) -> MemorySnapshot {
+        MemorySnapshot {
+            next_alloc_va: self.next_alloc_va,
+            regions: self.regions.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &MemorySnapshot) {
+        self.next_alloc_va = snap.next_alloc_va;
+        self.regions = snap.regions.clone();
+    }
 }
 
 fn resolve_wx_safe_perms(seg: &MemorySegment) -> PagePerms {
@@ -309,6 +340,11 @@ impl HleKernel {
                     Err(_) => Ok(0), // NULL on failure per Win32 contract
                 }
             }
+            ("kernelx.dll", "VirtualFree") => Ok(1),
+            ("kernelx.dll", "GetTickCount64") => {
+                self.qpc_ticks += 16;
+                Ok(self.qpc_ticks / 1000)
+            }
             ("kernelx.dll", "QueryPerformanceCounter") => {
                 self.qpc_ticks += 16_667;
                 let out_ptr = frame.args[0];
@@ -319,6 +355,10 @@ impl HleKernel {
             }
             ("d3d12_xs.dll", "D3D12CreateDevice") => {
                 Ok(0) // S_OK synthetic device handle
+            }
+            ("d3d12_xs.dll", "D3D12Submit3DScene") => {
+                self.video_flip_count += 1;
+                Ok(0)
             }
             ("xinput1_4.dll", "XInputGetState") => {
                 let user_idx = frame.args[0];
@@ -347,6 +387,14 @@ impl HleKernel {
             ("libSceVideoOut", "sceVideoOutSubmitFlip") => {
                 self.video_flip_count += 1;
                 Ok(0)
+            }
+            ("libSceAgcDriver", "sceAgcSubmit3DScene") => {
+                self.video_flip_count += 1;
+                Ok(0)
+            }
+            ("libkernel", "sceKernelGetProcessTime") => {
+                self.qpc_ticks += 16_667;
+                Ok(self.qpc_ticks)
             }
             ("libScePad", "scePadReadState") => {
                 let norm = self.pad.normalized(0.08);
@@ -387,6 +435,24 @@ impl HleKernel {
             }
             _ => Err(78), // ENOSYS
         }
+    }
+
+    pub fn snapshot(&self) -> HleStateSnapshot {
+        HleStateSnapshot {
+            memory: self.memory.snapshot(),
+            video_flip_count: self.video_flip_count,
+            audio_frames_submitted: self.audio_frames_submitted,
+            gdk_runtime_initialized: self.gdk_runtime_initialized,
+            qpc_ticks: self.qpc_ticks,
+        }
+    }
+
+    pub fn restore(&mut self, snap: &HleStateSnapshot) {
+        self.memory.restore(&snap.memory);
+        self.video_flip_count = snap.video_flip_count;
+        self.audio_frames_submitted = snap.audio_frames_submitted;
+        self.gdk_runtime_initialized = snap.gdk_runtime_initialized;
+        self.qpc_ticks = snap.qpc_ticks;
     }
 }
 

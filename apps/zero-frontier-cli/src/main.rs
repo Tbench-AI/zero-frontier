@@ -5,8 +5,9 @@ use std::process;
 use zf_abi::{CallingConvention, CanonicalCallFrame, GuestRegsX64};
 use zf_core::{ConsolePlatform, HostHardwareProfile, UnifiedPadState};
 use zf_cpu::{
-    build_playable_playstation_elf64_game, build_playable_xbox_gdk_game_pe64,
-    execute_guest_game_frame,
+    build_playable_playstation_elf64_game, build_playable_ps5_3d_game_elf64,
+    build_playable_xbox_3d_game_pe64, build_playable_xbox_gdk_game_pe64, execute_guest_game_frame,
+    ConsoleSession,
 };
 use zf_gpu::{ConsoleGpuCommand, DesktopRenderGraph, GuestFrameInputs};
 use zf_hle::HleKernel;
@@ -17,15 +18,16 @@ use zf_zero_kernels::VERIFIED_KERNEL_CATALOG;
 
 fn print_usage() {
     println!(
-        "Zero-Frontier v0.2.0 — Clean-Room Multi-Console Desktop Emulator Runtime (Rust + Tbench Zero)\n\
+        "Zero-Frontier v0.3.0 — Clean-Room Multi-Console 3D Desktop Emulator Runtime (Rust + Tbench Zero)\n\
          \n\
          USAGE:\n\
-           zero-frontier ui [--port PORT] [--no-open]   (Launch Desktop Emulator Application GUI)\n\
+           zero-frontier ui [--port PORT] [--no-open]   (Launch 3D Desktop Emulator Studio GUI)\n\
+           zero-frontier run <rom-path> [--frames N] [--lx X] [--ly Y] [--btn MASK] [--dump-ppm <path>] [--json]\n\
            zero-frontier doctor [--json]\n\
            zero-frontier kernels [--json]\n\
            zero-frontier inspect <executable-path> [--json]\n\
-           zero-frontier gen-sample <xbox-gdk|ps-orbis|xbox-game|ps5-game> <output-path>\n\
-           zero-frontier play-test [--platform xbox|ps4|ps5] [--lx X] [--ly Y] [--btn MASK] [--dump-ppm <path>] [--json]\n\
+           zero-frontier gen-sample <xbox-3d|ps5-3d|xbox-game|ps5-game|xbox-gdk|ps-orbis> <output-path>\n\
+           zero-frontier play-test [--platform xbox-3d|ps5-3d|xbox|ps4|ps5] [--lx X] [--ly Y] [--btn MASK] [--dump-ppm <path>] [--json]\n\
            zero-frontier run-demo [--platform xbox|ps4|ps5] [--width W] [--height H] [--dump-ppm <path>] [--json]\n"
     );
 }
@@ -73,7 +75,7 @@ fn cmd_doctor(json: bool) -> i32 {
     let hw = HostHardwareProfile::detect();
     if json {
         println!(
-            "{{\n  \"status\": \"ok\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"logical_cores\": {},\n  \"simd_tier\": \"{}\",\n  \"preferred_gpu_backend\": \"{}\",\n  \"verified_zero_kernels\": {},\n  \"enable_frame_warp\": {},\n  \"enable_cas_sharpen\": {}\n}}",
+            "{{\n  \"status\": \"ok\",\n  \"version\": \"0.3.0\",\n  \"os\": \"{}\",\n  \"arch\": \"{}\",\n  \"logical_cores\": {},\n  \"simd_tier\": \"{}\",\n  \"preferred_gpu_backend\": \"{}\",\n  \"verified_zero_kernels\": {},\n  \"enable_frame_warp\": {},\n  \"enable_cas_sharpen\": {}\n}}",
             hw.os,
             hw.arch,
             hw.logical_cores,
@@ -84,7 +86,7 @@ fn cmd_doctor(json: bool) -> i32 {
             hw.enable_cas_sharpen
         );
     } else {
-        println!("Zero-Frontier Host Doctor");
+        println!("Zero-Frontier v0.3.0 Host Doctor");
         println!("  OS / Arch            : {} / {}", hw.os, hw.arch);
         println!("  Logical CPU Cores    : {}", hw.logical_cores);
         println!("  SIMD Tier            : {}", hw.simd_tier);
@@ -195,13 +197,15 @@ fn cmd_inspect(path: &str, json: bool) -> i32 {
 fn cmd_gen_sample(kind: &str, out_path: &str) -> i32 {
     let stub = [0x48, 0x31, 0xC0, 0xC3];
     let bytes = match kind {
+        "xbox-3d" => build_playable_xbox_3d_game_pe64(),
+        "ps5-3d" => build_playable_ps5_3d_game_elf64(),
         "xbox-gdk" => build_minimal_pe64_gdk(&stub),
         "ps-orbis" => build_minimal_elf64_orbis(&stub),
         "xbox-game" => build_playable_xbox_gdk_game_pe64(),
         "ps5-game" => build_playable_playstation_elf64_game(true),
         _ => {
             eprintln!(
-                "error: unknown sample kind `{kind}` (expected `xbox-gdk`, `ps-orbis`, `xbox-game`, or `ps5-game`)"
+                "error: unknown sample kind `{kind}` (expected `xbox-3d`, `ps5-3d`, `xbox-game`, `ps5-game`, `xbox-gdk`, or `ps-orbis`)"
             );
             return 2;
         }
@@ -214,6 +218,126 @@ fn cmd_gen_sample(kind: &str, out_path: &str) -> i32 {
         "Generated clean-room `{kind}` executable -> {out_path} ({} bytes)",
         bytes.len()
     );
+    0
+}
+
+fn cmd_run_rom(rom_path: &str, args: &[String]) -> i32 {
+    let mut frames = 1usize;
+    let mut lx = 0.0f32;
+    let mut ly = 0.0f32;
+    let mut btn = 0u32;
+    let mut dump_ppm: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" if i + 1 < args.len() => {
+                frames = args[i + 1].parse::<usize>().unwrap_or(1).max(1);
+                i += 2;
+            }
+            "--lx" if i + 1 < args.len() => {
+                lx = args[i + 1].parse().unwrap_or(0.0);
+                i += 2;
+            }
+            "--ly" if i + 1 < args.len() => {
+                ly = args[i + 1].parse().unwrap_or(0.0);
+                i += 2;
+            }
+            "--btn" if i + 1 < args.len() => {
+                btn = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--dump-ppm" if i + 1 < args.len() => {
+                dump_ppm = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let bytes = match fs::read(rom_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: failed reading `{rom_path}`: {e}");
+            return 2;
+        }
+    };
+
+    let mut session = match ConsoleSession::from_rom_bytes(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            if json {
+                println!("{{\"status\": \"rejected\", \"error\": \"{e:?}\"}}");
+            } else {
+                eprintln!("error: failed booting `{rom_path}`: {e:?}");
+            }
+            return 1;
+        }
+    };
+
+    let pad = UnifiedPadState {
+        buttons_mask: btn,
+        left_stick: (lx, ly),
+        ..Default::default()
+    };
+
+    let mut total_inst = 0u64;
+    let mut last_result = None;
+    for _ in 0..frames {
+        match session.step_frame(pad, 1.25, 0.5, 0.65) {
+            Ok((rep, frame)) => {
+                total_inst += rep.instructions_executed;
+                last_result = Some((rep, frame));
+            }
+            Err(e) => {
+                eprintln!("error: guest x86_64 execution trapped on `{rom_path}`: {e:?}");
+                return 1;
+            }
+        }
+    }
+
+    let (rep, frame) = last_result.expect("at least 1 frame executed");
+    if let Some(ref p) = dump_ppm {
+        if let Err(e) = fs::write(p, frame.to_ppm_bytes()) {
+            eprintln!("error: failed writing PPM `{p}`: {e}");
+            return 2;
+        }
+    }
+
+    if json {
+        println!(
+            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"frames_executed\": {},\n  \"total_instructions\": {},\n  \"last_frame_instructions\": {},\n  \"hle_calls_dispatched\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
+            rep.platform,
+            rep.frame_number,
+            total_inst,
+            rep.instructions_executed,
+            rep.hle_calls_dispatched,
+            rep.triangles_3d,
+            rep.score,
+            rep.player_pos.0,
+            rep.player_pos.1,
+            frame.width,
+            frame.height,
+            frame.frame_sha256,
+            frame.audio_sha256
+        );
+    } else {
+        println!("Zero-Frontier Persistent Console VM Run Complete: {rom_path}");
+        println!("  Platform             : {}", rep.platform);
+        println!("  Frames Executed      : {}", rep.frame_number);
+        println!("  Total x86_64/SSE2    : {} instructions", total_inst);
+        println!("  3D Triangles Drawn   : {}", rep.triangles_3d);
+        println!("  Game Score           : {}", rep.score);
+        println!("  Resolution           : {}x{}", frame.width, frame.height);
+        println!("  Framebuffer SHA-256  : {}", frame.frame_sha256);
+    }
     0
 }
 
@@ -259,6 +383,8 @@ fn cmd_play_test(args: &[String]) -> i32 {
     }
 
     let raw_bin = match plat_tag {
+        "xbox-3d" => build_playable_xbox_3d_game_pe64(),
+        "ps5-3d" => build_playable_ps5_3d_game_elf64(),
         "xbox" | "xbox-gdk" => build_playable_xbox_gdk_game_pe64(),
         "ps4" | "orbis" => build_playable_playstation_elf64_game(false),
         "ps5" | "prospero" => build_playable_playstation_elf64_game(true),
@@ -290,11 +416,14 @@ fn cmd_play_test(args: &[String]) -> i32 {
 
     if json {
         println!(
-            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"instructions_executed\": {},\n  \"hle_calls_dispatched\": {},\n  \"exit_rax\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
+            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"instructions_executed\": {},\n  \"hle_calls_dispatched\": {},\n  \"exit_rax\": {},\n  \"frame_number\": {},\n  \"triangles_3d\": {},\n  \"score\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
             rep.platform,
             rep.instructions_executed,
             rep.hle_calls_dispatched,
             rep.exit_rax,
+            rep.frame_number,
+            rep.triangles_3d,
+            rep.score,
             rep.player_pos.0,
             rep.player_pos.1,
             frame.width,
@@ -303,12 +432,13 @@ fn cmd_play_test(args: &[String]) -> i32 {
             frame.audio_sha256
         );
     } else {
-        println!("Zero-Frontier Live x86_64 Guest Game Frame Verified");
+        println!("Zero-Frontier Live x86_64/SSE2 Guest Game Frame Verified");
         println!("  Platform             : {}", rep.platform);
         println!("  Entry Point VA       : 0x{:016x}", rep.entry_point_va);
         println!("  x86_64 Instructions  : {}", rep.instructions_executed);
         println!("  HLE OS/GPU Dispatches: {}", rep.hle_calls_dispatched);
-        println!("  Player Sprite Pos    : ({}, {})", rep.player_pos.0, rep.player_pos.1);
+        println!("  3D Triangles Drawn   : {}", rep.triangles_3d);
+        println!("  HUD / Sprite Pos     : ({}, {})", rep.player_pos.0, rep.player_pos.1);
         println!("  Framebuffer SHA-256  : {}", frame.frame_sha256);
     }
     0
@@ -462,7 +592,7 @@ fn cmd_run_demo(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        // Double-clicking zero-frontier.exe on desktop launches the Emulator Studio GUI!
+        // Double-clicking zero-frontier.exe on desktop launches the 3D Emulator Studio GUI!
         let code = cmd_ui(&[]);
         if code != 0 {
             process::exit(code);
@@ -476,6 +606,14 @@ fn main() {
     let json = args.iter().any(|a| a == "--json");
     let code = match args[0].as_str() {
         "ui" | "studio" => cmd_ui(&args[1..]),
+        "run" => {
+            if args.len() < 2 {
+                eprintln!("error: `run` requires <rom-path>");
+                2
+            } else {
+                cmd_run_rom(&args[1], &args[2..])
+            }
+        }
         "doctor" => cmd_doctor(json),
         "kernels" => cmd_kernels(json),
         "inspect" => {

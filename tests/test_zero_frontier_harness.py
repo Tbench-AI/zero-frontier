@@ -129,6 +129,7 @@ def test_compiled_zero_frontier_cli_end_to_end(tmp_path: Path) -> None:
             REPO_ROOT / "target" / "debug" / "zero-frontier",
             REPO_ROOT / "target" / "release" / "zero-frontier.exe",
             REPO_ROOT / "target" / "debug" / "zero-frontier.exe",
+            REPO_ROOT / "zero-frontier.exe",
         ]
         found = next((c for c in candidates if c.is_file()), None)
         if found is None:
@@ -231,4 +232,64 @@ def test_compiled_zero_frontier_cli_end_to_end(tmp_path: Path) -> None:
         assert moved["player_x"] > idle["player_x"] + 8
         assert moved["player_y"] < idle["player_y"] - 4
         assert moved["frame_sha256"] != idle["frame_sha256"]
+
+    # v0.3.0 Tight 3D + SSE2 + Multi-Frame Persistent ConsoleSession ROM Verification
+    for sample_kind, expected_plat in (
+        ("xbox-3d", "xbox-series-gdk"),
+        ("ps5-3d", "playstation-prospero-ps5"),
+    ):
+        rom_path = tmp_path / f"{sample_kind}.bin"
+        ppm_3d = tmp_path / f"{sample_kind}.ppm"
+        subprocess.check_call([cli_bin, "gen-sample", sample_kind, str(rom_path)])
+
+        f1 = json.loads(
+            subprocess.check_output(
+                [
+                    cli_bin,
+                    "run",
+                    str(rom_path),
+                    "--frames",
+                    "1",
+                    "--lx",
+                    "0.90",
+                    "--ly",
+                    "-0.60",
+                    "--btn",
+                    "1",
+                    "--json",
+                ],
+                text=True,
+            )
+        )
+        f6 = json.loads(
+            subprocess.check_output(
+                [
+                    cli_bin,
+                    "run",
+                    str(rom_path),
+                    "--frames",
+                    "6",
+                    "--lx",
+                    "0.90",
+                    "--ly",
+                    "-0.60",
+                    "--btn",
+                    "1",
+                    "--dump-ppm",
+                    str(ppm_3d),
+                    "--json",
+                ],
+                text=True,
+            )
+        )
+        assert f1["platform"] == expected_plat
+        assert f1["resolution"] == "128x72"
+        assert f1["triangles_3d"] >= 5
+        assert f6["frames_executed"] == 6
+        assert f6["triangles_3d"] >= 5
+        assert f6["player_x"] > f1["player_x"]
+        assert f6["score"] > f1["score"]
+        assert f6["frame_sha256"] != f1["frame_sha256"]
+        assert ppm_3d.read_bytes().startswith(b"P6\n128 72\n255\n")
+
 
