@@ -216,7 +216,6 @@ pub fn sample_procedural_texture(tex_id: u32, u: f32, v: f32) -> [f32; 3] {
         _ => {
             // Perspective Runway Deck Checker & Centerline Strobe Beacon
             let uu = u.rem_euclid(1.0);
-            let vv = v.rem_euclid(1.0);
             if (uu - 0.5).abs() < 0.065 && (v * 6.0).rem_euclid(1.0) < 0.58 {
                 [2.20, 2.10, 1.45]
             } else {
