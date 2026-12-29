@@ -1,0 +1,12 @@
+[package]
+name = "zf-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Unified multi-console command-stream translator (Xbox D3D12X & PlayStation GNM/AGC) and Z3-verified Zero compute render graph"
+
+[dependencies]
+zf-core = { path = "../zf-core" }
+zf-shader = { path = "../zf-shader" }
+zf-zero-kernels = { path = "../zf-zero-kernels" }

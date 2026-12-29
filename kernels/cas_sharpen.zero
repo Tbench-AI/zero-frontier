@@ -1,0 +1,38 @@
+# Contrast-Adaptive Spatial Sharpening (`cas_sharpen`)
+# 5-tap edge-aware sharpening filter inspired by console FidelityFX CAS passes.
+
+BX: const = 16
+BY: const = 16
+
+@kernel(grid=(ceildiv(W, BX), ceildiv(H, BY)), block=(BX, BY))
+def cas_sharpen(
+    H: dim,
+    W: dim,
+    sharpness: f32,
+    img: In[f32, H, W],
+    out: Out[f32, H, W],
+):
+    requires(H >= 3 and W >= 3 and H <= 8192 and W <= 8192)
+    requires(isfinite(sharpness) and sharpness >= 0.0 and sharpness <= 1.0)
+    requires(bounded(img, 1.0))
+
+    x = bid(0) * BX + tid(0)
+    y = bid(1) * BY + tid(1)
+    if x < W and y < H:
+        c = min(max(img[y, x], 0.0), 1.0)
+        if x > 0 and y > 0 and x + 1 < W and y + 1 < H:
+            n = min(max(img[y - 1, x], 0.0), 1.0)
+            s = min(max(img[y + 1, x], 0.0), 1.0)
+            w = min(max(img[y, x - 1], 0.0), 1.0)
+            e = min(max(img[y, x + 1], 0.0), 1.0)
+            mn = min(c, min(min(n, s), min(w, e)))
+            mx = max(c, max(max(n, s), max(w, e)))
+            headroom = max(min(mn, 1.0 - mx), 0.0)
+            ratio = min(max(headroom / (mx + 0.001), 0.0), 1.0)
+            amp = sqrt(ratio)
+            wt = -0.125 * sharpness * amp
+            denom = 1.0 + 4.0 * wt
+            val = (c + wt * (n + s + w + e)) / denom
+            out[y, x] = min(max(val, 0.0), 1.0)
+        else:
+            out[y, x] = c

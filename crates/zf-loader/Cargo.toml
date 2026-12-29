@@ -1,0 +1,10 @@
+[package]
+name = "zf-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room PE32+ (Xbox Series GDK) and ELF64 (PlayStation Orbis/Prospero) executable loader with strict DRM/encryption refusal"
+
+[dependencies]
+zf-core = { path = "../zf-core" }

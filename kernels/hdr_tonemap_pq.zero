@@ -1,0 +1,23 @@
+# Console HDR10 Linear Scene -> ACES Filmic & Perceptual Display Tonemapper
+# Formally proved free of division-by-zero, negative sqrt, and NaN/Inf overflow.
+
+T: const = 256
+
+@kernel(grid=(ceildiv(N, T),), block=(T,))
+def hdr_tonemap_pq(
+    N: dim,
+    exposure: f32,
+    hdr_in: In[f32, N],
+    display_out: Out[f32, N],
+):
+    requires(N > 0 and N <= 33554432)
+    requires(isfinite(exposure) and exposure >= 0.01 and exposure <= 16.0)
+    requires(bounded(hdr_in, 1024.0))
+
+    i = bid(0) * T + tid(0)
+    if i < N:
+        v = max(hdr_in[i], 0.0) * exposure
+        num = v * (2.51 * v + 0.03)
+        den = v * (2.43 * v + 0.59) + 0.14
+        mapped = min(max(num / den, 0.0), 1.0)
+        display_out[i] = sqrt(mapped)

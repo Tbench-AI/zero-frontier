@@ -1,0 +1,39 @@
+# Motion-Vector Asynchronous Frame Warp (`frame_warp`)
+# Sub-pixel gradient reprojection with neighborhood anti-ghosting clamp,
+# inspired by Reflex 2 / console low-latency late-latch frame warp.
+
+BX: const = 16
+BY: const = 16
+
+@kernel(grid=(ceildiv(W, BX), ceildiv(H, BY)), block=(BX, BY))
+def frame_warp(
+    H: dim,
+    W: dim,
+    dt: f32,
+    prev_frame: In[f32, H, W],
+    mv_x: In[f32, H, W],
+    mv_y: In[f32, H, W],
+    warped: Out[f32, H, W],
+):
+    requires(H >= 3 and W >= 3 and H <= 8192 and W <= 8192)
+    requires(isfinite(dt) and dt >= 0.0 and dt <= 1.0)
+    requires(bounded(prev_frame, 1.0))
+    requires(bounded(mv_x, 32.0) and bounded(mv_y, 32.0))
+
+    x = bid(0) * BX + tid(0)
+    y = bid(1) * BY + tid(1)
+    if x < W and y < H:
+        c = min(max(prev_frame[y, x], 0.0), 1.0)
+        if x > 0 and y > 0 and x + 1 < W and y + 1 < H:
+            n = min(max(prev_frame[y - 1, x], 0.0), 1.0)
+            s = min(max(prev_frame[y + 1, x], 0.0), 1.0)
+            w = min(max(prev_frame[y, x - 1], 0.0), 1.0)
+            e = min(max(prev_frame[y, x + 1], 0.0), 1.0)
+            mn = min(c, min(min(n, s), min(w, e)))
+            mx = max(c, max(max(n, s), max(w, e)))
+            gx = 0.5 * (e - w)
+            gy = 0.5 * (s - n)
+            pred = c - dt * (mv_x[y, x] * gx + mv_y[y, x] * gy)
+            warped[y, x] = min(max(pred, mn), mx)
+        else:
+            warped[y, x] = c

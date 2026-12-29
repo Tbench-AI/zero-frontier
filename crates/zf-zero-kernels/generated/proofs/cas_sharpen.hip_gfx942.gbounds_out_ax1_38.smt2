@@ -1,0 +1,57 @@
+; benchmark generated from python API
+(set-info :status unknown)
+(declare-fun H () Int)
+(declare-fun W () Int)
+(declare-fun sharpness () Real)
+(declare-fun blockIdx_0 () Int)
+(declare-fun blockIdx_1 () Int)
+(declare-fun threadIdx_0 () Int)
+(declare-fun threadIdx_1 () Int)
+(assert
+ (>= H 0))
+(assert
+ (<= H 2147483647))
+(assert
+ (>= W 0))
+(assert
+ (<= W 2147483647))
+(assert
+ (<= 3 H))
+(assert
+ (<= 3 W))
+(assert
+ (>= 8192 H))
+(assert
+ (>= 8192 W))
+(assert
+ (<= 0.0 sharpness))
+(assert
+ (>= 1.0 sharpness))
+(assert
+ (>= blockIdx_0 0))
+(assert
+ (< blockIdx_0 (div (+ W 15) 16)))
+(assert
+ (>= blockIdx_1 0))
+(assert
+ (let ((?x35 (div (+ H 15) 16)))
+ (< blockIdx_1 ?x35)))
+(assert
+ (>= threadIdx_0 0))
+(assert
+ (< threadIdx_0 16))
+(assert
+ (>= threadIdx_1 0))
+(assert
+ (< threadIdx_1 16))
+(assert
+ (and (< (+ (* blockIdx_0 16) threadIdx_0) W) (< (+ (* blockIdx_1 16) threadIdx_1) H)))
+(assert
+ (let (($x219 (and (< 0 (+ (* blockIdx_0 16) threadIdx_0)) (< 0 (+ (* blockIdx_1 16) threadIdx_1)))))
+ (let (($x489 (and (and $x219 (< (+ (+ (* blockIdx_0 16) threadIdx_0) 1) W)) (< (+ (+ (* blockIdx_1 16) threadIdx_1) 1) H))))
+ (not $x489))))
+(assert
+ (or (< (+ (* blockIdx_0 16) threadIdx_0) 0) (>= (+ (+ (* blockIdx_0 16) threadIdx_0) 0) W)))
+(check-sat)
+
+(check-sat)

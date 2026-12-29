@@ -1,0 +1,244 @@
+{
+  "reports": [
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "cuda:sm90",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 32,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 49152
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    },
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "cuda:sm100",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 32,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 49152
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    },
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "hip:gfx942",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 64,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 65536
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    },
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "metal:apple",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 32,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 32768
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    },
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "vulkan:spirv",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 32,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 32768
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    },
+    {
+      "schema": "zero.verify/0.1",
+      "compiler_version": "0.6.1",
+      "solver": "z3 5.5.0",
+      "kernel": "hdr_tonemap_pq",
+      "target": "cpu:c11",
+      "status": "VERIFIED_CONDITIONAL",
+      "passed": true,
+      "numerical_profile": "strict-f32",
+      "source_sha256": "78ec1cc90dc63ecdd9630069e896d759c4859d96fe9070480c1709c7ee03ebaf",
+      "resources": {
+        "block_threads": 256,
+        "subgroup_width": 32,
+        "user_shared_bytes": 0,
+        "reduction_scratch_bytes": 0,
+        "total_shared_bytes": 0,
+        "shared_limit_bytes": 49152
+      },
+      "obligations": {
+        "requires_satisfiable": "PROVED",
+        "global_bounds": "PROVED",
+        "integer_arithmetic": "PROVED",
+        "shared_bounds_and_budget": "PROVED",
+        "alignment": "NOT_APPLICABLE",
+        "barrier_uniformity": "PROVED",
+        "shared_memory_races": "PROVED",
+        "numeric_domains": "PROVED_WITH_INPUT_CONTRACT"
+      },
+      "launch_checks": [
+        "shape_conformance",
+        "allocation_capacity",
+        "nonaliasing_byte_ranges",
+        "strict_f32_scalar_guards",
+        "target_compatibility"
+      ],
+      "input_assumptions": [
+        "bounded(hdr_in, 1024)"
+      ],
+      "diagnostics": []
+    }
+  ]
+}

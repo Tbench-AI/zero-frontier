@@ -1,0 +1,9 @@
+[package]
+name = "zf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core hardware profiles, clean-room console targets, SHA-256 integrity, DualSense/XInput HID state, and telemetry for Zero-Frontier"
+
+[dependencies]

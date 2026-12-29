@@ -1,0 +1,12 @@
+[package]
+name = "zf-hle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Multi-console High-Level OS/Kernel Emulation (virtual memory W^X arena, traversal-proof sandboxed VFS, Xbox GDK & PlayStation Orbis/Prospero syscall/module registry)"
+
+[dependencies]
+zf-core = { path = "../zf-core" }
+zf-abi = { path = "../zf-abi" }
+zf-loader = { path = "../zf-loader" }

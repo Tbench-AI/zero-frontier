@@ -1,0 +1,36 @@
+# Console Unified-Memory 8x8 Morton Micro-Tile Deswizzler (`untile_sw4kb`)
+# Converts Xbox Series (GDK/RDNA2) & PlayStation (Orbis/Prospero GCN/RDNA2)
+# Z-order 8x8 micro-tiled surfaces into linear row-major desktop GPU surfaces.
+
+BX: const = 16
+BY: const = 16
+
+@kernel(grid=(ceildiv(W, BX), ceildiv(H, BY)), block=(BX, BY))
+def untile_sw4kb(
+    TH: dim,
+    TW: dim,
+    H: dim,
+    W: dim,
+    tiled: In[f32, TH, TW, 64],
+    linear: Out[f32, H, W],
+):
+    requires(TH > 0 and TW > 0 and TH <= 1024 and TW <= 1024)
+    requires(H == TH * 8 and W == TW * 8)
+    requires(bounded(tiled, 65504.0))
+
+    x = bid(0) * BX + tid(0)
+    y = bid(1) * BY + tid(1)
+    if x < W and y < H:
+        tile_x = x // 8
+        tile_y = y // 8
+        lx = x % 8
+        ly = y % 8
+        m = (
+            (lx % 2)
+            + 2 * (ly % 2)
+            + 4 * ((lx // 2) % 2)
+            + 8 * ((ly // 2) % 2)
+            + 16 * (lx // 4)
+            + 32 * (ly // 4)
+        )
+        linear[y, x] = tiled[tile_y, tile_x, m]

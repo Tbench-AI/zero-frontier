@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zf-core",
+    "crates/zf-abi",
+    "crates/zf-loader",
+    "crates/zf-hle",
+    "crates/zf-shader",
+    "crates/zf-zero-kernels",
+    "crates/zf-gpu",
+    "apps/zero-frontier-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Tbench-AI/zero-frontier"
+authors = ["Numan <numanvalo@gmail.com>"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

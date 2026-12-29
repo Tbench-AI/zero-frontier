@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-zero-verification:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python -m pip install pytest
+      - name: Build workspace (Rust + Z3-verified Zero C11 static archive)
+        run: cargo build --workspace --release
+      - name: Run Rust unit & integration tests
+        run: cargo test --workspace
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Python Z3 proof-bundle & CLI E2E harness
+        run: pytest -v

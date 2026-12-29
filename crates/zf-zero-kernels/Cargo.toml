@@ -1,0 +1,11 @@
+[package]
+name = "zf-zero-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+description = "Safe zero-copy 16B-aligned Rust FFI and multi-vendor shader catalog (Vulkan SPIR-V, Metal 3.1, CUDA, ROCm HIP, C11) for Z3-verified Tbench Zero console-to-desktop kernels"
+
+[dependencies]
+zf-core = { path = "../zf-core" }

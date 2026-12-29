@@ -1,0 +1,20 @@
+[package]
+name = "zero-frontier-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-Frontier desktop CLI: clean-room Xbox Series (GDK) & PlayStation (Orbis/Prospero) translation runtime powered by Rust and Z3-verified Tbench Zero GPU kernels"
+
+[[bin]]
+name = "zero-frontier"
+path = "src/main.rs"
+
+[dependencies]
+zf-core = { path = "../../crates/zf-core" }
+zf-abi = { path = "../../crates/zf-abi" }
+zf-loader = { path = "../../crates/zf-loader" }
+zf-hle = { path = "../../crates/zf-hle" }
+zf-shader = { path = "../../crates/zf-shader" }
+zf-zero-kernels = { path = "../../crates/zf-zero-kernels" }
+zf-gpu = { path = "../../crates/zf-gpu" }

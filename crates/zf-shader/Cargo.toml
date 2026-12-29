@@ -1,0 +1,10 @@
+[package]
+name = "zf-shader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room console RDNA2 (gfx10) shader instruction decoder, typed SSA IR, deterministic SHA-256 disk/memory cache, and SPIR-V 1.3 binary emitter"
+
+[dependencies]
+zf-core = { path = "../zf-core" }

@@ -1,0 +1,104 @@
+{
+  "schema": "zero.abi/0.1",
+  "compiler_version": "0.6.1",
+  "kernel": "hdr_tonemap_pq",
+  "entrypoint": "zero_hdr_tonemap_pq",
+  "cpu_entrypoint": "zero_hdr_tonemap_pq_cpu",
+  "block": [
+    256
+  ],
+  "params": [
+    {
+      "name": "N",
+      "kind": "scalar",
+      "dtype": "dim"
+    },
+    {
+      "name": "exposure",
+      "kind": "scalar",
+      "dtype": "f32"
+    },
+    {
+      "name": "hdr_in",
+      "kind": "tensor",
+      "access": "In",
+      "dtype": "f32",
+      "elem_bytes": 4,
+      "shape": [
+        "N"
+      ]
+    },
+    {
+      "name": "display_out",
+      "kind": "tensor",
+      "access": "Out",
+      "dtype": "f32",
+      "elem_bytes": 4,
+      "shape": [
+        "N"
+      ]
+    }
+  ],
+  "targets": [
+    {
+      "id": "cuda:sm90",
+      "backend": "cuda",
+      "architecture": "sm_90",
+      "subgroup_width": 32,
+      "static_shared_limit": 49152,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".sm90.cu",
+      "description": "NVIDIA Hopper H100 (CUDA C++17, 32-lane warp, 48 KiB static shared memory)"
+    },
+    {
+      "id": "cuda:sm100",
+      "backend": "cuda",
+      "architecture": "sm_100",
+      "subgroup_width": 32,
+      "static_shared_limit": 49152,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".sm100.cu",
+      "description": "NVIDIA Blackwell B200 (CUDA C++17, 32-lane warp, 48 KiB static shared memory)"
+    },
+    {
+      "id": "hip:gfx942",
+      "backend": "hip",
+      "architecture": "gfx942",
+      "subgroup_width": 64,
+      "static_shared_limit": 65536,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".gfx942.hip",
+      "description": "AMD Instinct MI300X (ROCm HIP C++17, 64-lane CDNA3 wavefront, 64 KiB LDS)"
+    },
+    {
+      "id": "metal:apple",
+      "backend": "metal",
+      "architecture": "apple_gpu",
+      "subgroup_width": 32,
+      "static_shared_limit": 32768,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".metal",
+      "description": "Apple Silicon GPU (Metal Shading Language 3.1, 32-lane simdgroup, 32 KiB threadgroup memory)"
+    },
+    {
+      "id": "vulkan:spirv",
+      "backend": "vulkan",
+      "architecture": "glsl450",
+      "subgroup_width": 32,
+      "static_shared_limit": 32768,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".comp",
+      "description": "Portable Vulkan Compute Shader (GLSL 4.50 -> SPIR-V, subgroup arithmetic, 32 KiB shared memory)"
+    },
+    {
+      "id": "cpu:c11",
+      "backend": "cpu",
+      "architecture": "c11",
+      "subgroup_width": 32,
+      "static_shared_limit": 49152,
+      "max_threads_per_block": 1024,
+      "file_suffix": ".c",
+      "description": "Portable CPU C11 simulator (subgroup=32, 48 KiB portable static budget)"
+    }
+  ]
+}
