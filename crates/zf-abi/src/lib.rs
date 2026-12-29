@@ -216,7 +216,7 @@ mod tests {
         regs.r10 = 0x1002;
         regs.r8 = u64::MAX;
         regs.r9 = 0;
-        let mut sc = CanonicalCallFrame::from_sysv_syscall(&regs);
+        let sc = CanonicalCallFrame::from_sysv_syscall(&regs);
         assert_eq!(sc.syscall_or_ordinal, 477);
         assert_eq!(sc.args[3], 0x1002);
 
