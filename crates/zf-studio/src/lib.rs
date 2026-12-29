@@ -288,8 +288,9 @@ fn launch_native_app_window(url: &str) {
         ];
         for ep in edge_paths {
             if std::path::Path::new(ep).is_file() {
+                let app_arg = format!("--app={url}");
                 let _ = Command::new(ep)
-                    .args([&format!("--app={url}"), "--window-size=1180,760"])
+                    .args([app_arg.as_str(), "--window-size=1180,760"])
                     .spawn();
                 return;
             }

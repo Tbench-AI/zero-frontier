@@ -264,10 +264,7 @@ impl GuestCpuX64 {
 
         let mut sym_cursor = 0usize;
         let mut desc_va = import_va;
-        loop {
-            let Ok(desc) = hle.memory.read_bytes(desc_va, 20).map(|b| b.to_vec()) else {
-                break;
-            };
+        while let Ok(desc) = hle.memory.read_bytes(desc_va, 20).map(|b| b.to_vec()) {
             let ilt_rva = u32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
             let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
             let iat_rva = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
@@ -275,11 +272,9 @@ impl GuestCpuX64 {
                 break;
             }
             let mut slot_va = img.image_base + (iat_rva as u64);
-            loop {
-                let Ok(eb) = hle.memory.read_bytes(slot_va, 8).map(|b| b.to_vec()) else {
-                    break;
-                };
-                let entry = u64::from_le_bytes([eb[0], eb[1], eb[2], eb[3], eb[4], eb[5], eb[6], eb[7]]);
+            while let Ok(eb) = hle.memory.read_bytes(slot_va, 8).map(|b| b.to_vec()) {
+                let entry =
+                    u64::from_le_bytes([eb[0], eb[1], eb[2], eb[3], eb[4], eb[5], eb[6], eb[7]]);
                 if entry == 0 {
                     break;
                 }
@@ -1042,29 +1037,66 @@ pub fn build_playable_xbox_gdk_game_pe64() -> Vec<u8> {
     // Descriptors at 0x2080..0x20E4
     // ILTs at 0x2100, 0x2110, 0x2120, 0x2130
     // Strings & Hint/Names starting at 0x2160
-    let imports: [(&[u8], &[u8], u32, u32, u32, u32); 4] = [
-        (b"xgameruntime.dll\0", b"XGameRuntimeInitialize\0", 0x2030, 0x2100, 0x2160, 0x2178),
-        (b"xinput1_4.dll\0", b"XInputGetState\0", 0x2040, 0x2110, 0x2198, 0x21B0),
-        (b"kernelx.dll\0", b"VirtualAlloc\0", 0x2050, 0x2120, 0x21C8, 0x21E0),
-        (b"d3d12_xs.dll\0", b"D3D12PresentTiledFrame\0", 0x2060, 0x2130, 0x21F8, 0x2210),
+    struct PeImportSpec<'a> {
+        dll: &'a [u8],
+        sym: &'a [u8],
+        iat_rva: u32,
+        ilt_rva: u32,
+        dll_rva: u32,
+        hn_rva: u32,
+    }
+
+    let imports = [
+        PeImportSpec {
+            dll: b"xgameruntime.dll\0",
+            sym: b"XGameRuntimeInitialize\0",
+            iat_rva: 0x2030,
+            ilt_rva: 0x2100,
+            dll_rva: 0x2160,
+            hn_rva: 0x2178,
+        },
+        PeImportSpec {
+            dll: b"xinput1_4.dll\0",
+            sym: b"XInputGetState\0",
+            iat_rva: 0x2040,
+            ilt_rva: 0x2110,
+            dll_rva: 0x2198,
+            hn_rva: 0x21B0,
+        },
+        PeImportSpec {
+            dll: b"kernelx.dll\0",
+            sym: b"VirtualAlloc\0",
+            iat_rva: 0x2050,
+            ilt_rva: 0x2120,
+            dll_rva: 0x21C8,
+            hn_rva: 0x21E0,
+        },
+        PeImportSpec {
+            dll: b"d3d12_xs.dll\0",
+            sym: b"D3D12PresentTiledFrame\0",
+            iat_rva: 0x2060,
+            ilt_rva: 0x2130,
+            dll_rva: 0x21F8,
+            hn_rva: 0x2210,
+        },
     ];
 
-    for (idx, (dll, sym, iat_rva, ilt_rva, dll_rva, hn_rva)) in imports.iter().enumerate() {
+    for (idx, imp) in imports.iter().enumerate() {
         let d_off = 0x480 + idx * 20;
-        buf[d_off..d_off + 4].copy_from_slice(&ilt_rva.to_le_bytes());
-        buf[d_off + 12..d_off + 16].copy_from_slice(&dll_rva.to_le_bytes());
-        buf[d_off + 16..d_off + 20].copy_from_slice(&iat_rva.to_le_bytes());
+        buf[d_off..d_off + 4].copy_from_slice(&imp.ilt_rva.to_le_bytes());
+        buf[d_off + 12..d_off + 16].copy_from_slice(&imp.dll_rva.to_le_bytes());
+        buf[d_off + 16..d_off + 20].copy_from_slice(&imp.iat_rva.to_le_bytes());
 
-        let iat_off = 0x400 + (*iat_rva - 0x2000) as usize;
-        let ilt_off = 0x400 + (*ilt_rva - 0x2000) as usize;
-        buf[iat_off..iat_off + 8].copy_from_slice(&(*hn_rva as u64).to_le_bytes());
-        buf[ilt_off..ilt_off + 8].copy_from_slice(&(*hn_rva as u64).to_le_bytes());
+        let iat_off = 0x400 + (imp.iat_rva - 0x2000) as usize;
+        let ilt_off = 0x400 + (imp.ilt_rva - 0x2000) as usize;
+        buf[iat_off..iat_off + 8].copy_from_slice(&(imp.hn_rva as u64).to_le_bytes());
+        buf[ilt_off..ilt_off + 8].copy_from_slice(&(imp.hn_rva as u64).to_le_bytes());
 
-        let dll_off = 0x400 + (*dll_rva - 0x2000) as usize;
-        buf[dll_off..dll_off + dll.len()].copy_from_slice(dll);
+        let dll_off = 0x400 + (imp.dll_rva - 0x2000) as usize;
+        buf[dll_off..dll_off + imp.dll.len()].copy_from_slice(imp.dll);
 
-        let hn_off = 0x400 + (*hn_rva - 0x2000) as usize;
-        buf[hn_off + 2..hn_off + 2 + sym.len()].copy_from_slice(sym);
+        let hn_off = 0x400 + (imp.hn_rva - 0x2000) as usize;
+        buf[hn_off + 2..hn_off + 2 + imp.sym.len()].copy_from_slice(imp.sym);
     }
 
     buf
