@@ -9,10 +9,14 @@ jobs:
   rust-and-zero-verification:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Configure MSVC C11 compiler environment on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -27,5 +31,13 @@ jobs:
         run: cargo test --workspace
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Python Z3 proof-bundle & CLI E2E harness
+      - name: Run Python Z3 proof-bundle & live x86_64 game CLI E2E harness
         run: pytest -v
+      - name: Upload native desktop executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-frontier-${{ matrix.os }}
+          path: |
+            target/release/zero-frontier
+            target/release/zero-frontier.exe
+          if-no-files-found: error

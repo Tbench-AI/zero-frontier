@@ -177,6 +177,30 @@ impl GuestMemoryArena {
         Ok(&region.data[off..off + len])
     }
 
+    /// Returns `true` iff `va` lies inside a mapped region with `PagePerms.exec == true`.
+    pub fn is_executable_va(&self, va: u64) -> bool {
+        let Some((_, region)) = self.regions.range(..=va).next_back() else {
+            return false;
+        };
+        let off = (va - region.base_va) as usize;
+        region.perms.exec && off < region.size
+    }
+
+    /// Fetches up to `max_len` instruction bytes starting at `va` within an executable (`RX`) region.
+    pub fn read_exec_window(&self, va: u64, max_len: usize) -> Result<Vec<u8>, HleError> {
+        let (_, region) = self
+            .regions
+            .range(..=va)
+            .next_back()
+            .ok_or(HleError::AccessViolation(va))?;
+        let off = (va - region.base_va) as usize;
+        if !region.perms.exec || off >= region.size {
+            return Err(HleError::AccessViolation(va));
+        }
+        let avail = (region.size - off).min(max_len);
+        Ok(region.data[off..off + avail].to_vec())
+    }
+
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }

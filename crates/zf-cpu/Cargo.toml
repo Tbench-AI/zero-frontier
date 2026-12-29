@@ -1,0 +1,16 @@
+[package]
+name = "zf-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room x86_64 user-space guest execution engine with W^X NX enforcement, PE32+ IAT HLE thunk trapping, PlayStation ELF64 SYSCALL dispatch, and playable Xbox/PlayStation homebrew test games"
+
+[dependencies]
+zf-core = { path = "../zf-core" }
+zf-abi = { path = "../zf-abi" }
+zf-loader = { path = "../zf-loader" }
+zf-hle = { path = "../zf-hle" }
+zf-gpu = { path = "../zf-gpu" }
+zf-shader = { path = "../zf-shader" }
+zf-zero-kernels = { path = "../zf-zero-kernels" }

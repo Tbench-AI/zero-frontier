@@ -1,0 +1,14 @@
+[package]
+name = "zf-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-Frontier Desktop Emulator Application GUI & local live x86_64 guest framebuffer/controller server"
+
+[dependencies]
+zf-core = { path = "../zf-core" }
+zf-abi = { path = "../zf-abi" }
+zf-loader = { path = "../zf-loader" }
+zf-cpu = { path = "../zf-cpu" }
+zf-zero-kernels = { path = "../zf-zero-kernels" }

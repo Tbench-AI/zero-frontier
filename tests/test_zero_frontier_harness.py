@@ -197,3 +197,38 @@ def test_compiled_zero_frontier_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert demo_xbox["frame_sha256"] == demo_ps5["frame_sha256"]
     assert ppm_out.read_bytes().startswith(b"P6\n64 64\n255\n")
+
+    # Tight end-to-end x86_64 guest executable verification (Xbox PE32+ & PlayStation ELF64)
+    for plat, expected_plat in (("xbox", "xbox-series-gdk"), ("ps5", "playstation-prospero-ps5")):
+        idle = json.loads(
+            subprocess.check_output(
+                [cli_bin, "play-test", "--platform", plat, "--lx", "0.0", "--ly", "0.0", "--json"],
+                text=True,
+            )
+        )
+        moved = json.loads(
+            subprocess.check_output(
+                [
+                    cli_bin,
+                    "play-test",
+                    "--platform",
+                    plat,
+                    "--lx",
+                    "0.95",
+                    "--ly",
+                    "-0.85",
+                    "--btn",
+                    "1",
+                    "--json",
+                ],
+                text=True,
+            )
+        )
+        assert idle["platform"] == expected_plat
+        assert idle["exit_rax"] == 0 and moved["exit_rax"] == 0
+        assert idle["instructions_executed"] > 20000
+        assert (idle["player_x"], idle["player_y"]) == (32, 20)
+        assert moved["player_x"] > idle["player_x"] + 8
+        assert moved["player_y"] < idle["player_y"] - 4
+        assert moved["frame_sha256"] != idle["frame_sha256"]
+

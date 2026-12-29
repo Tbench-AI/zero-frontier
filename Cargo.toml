@@ -8,6 +8,8 @@ members = [
     "crates/zf-shader",
     "crates/zf-zero-kernels",
     "crates/zf-gpu",
+    "crates/zf-cpu",
+    "crates/zf-studio",
     "apps/zero-frontier-cli",
 ]
 

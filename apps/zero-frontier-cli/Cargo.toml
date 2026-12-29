@@ -18,3 +18,5 @@ zf-hle = { path = "../../crates/zf-hle" }
 zf-shader = { path = "../../crates/zf-shader" }
 zf-zero-kernels = { path = "../../crates/zf-zero-kernels" }
 zf-gpu = { path = "../../crates/zf-gpu" }
+zf-cpu = { path = "../../crates/zf-cpu" }
+zf-studio = { path = "../../crates/zf-studio" }

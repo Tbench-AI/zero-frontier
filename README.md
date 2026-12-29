@@ -75,7 +75,9 @@ All five kernels are verified across **`vulkan:spirv`**, **`metal:apple`**, **`c
 - **`crates/zf-shader`** — RDNA2 (`gfx10`) 32/64-bit instruction decoder (`SOPP`, `VOP1`, `VOP2`, `EXP`), SPIR-V 1.3 binary module emitter, and SHA-256 pipeline cache.
 - **`crates/zf-zero-kernels`** — Zero-copy 16-byte-aligned Rust FFI (`AlignedBuffer<T>`) statically linked against `zero build` C11 outputs, plus embedded Vulkan/Metal/CUDA/HIP verified shader catalog.
 - **`crates/zf-gpu`** — Unified multi-console render/audio graph executing command streams end-to-end and exporting deterministic RGB24 `P6` PPM frames.
-- **`apps/zero-frontier-cli`** — `zero-frontier` desktop CLI (`doctor`, `kernels`, `inspect`, `gen-sample`, `run-demo`).
+- **`crates/zf-cpu`** — Clean-room `x86_64` user-space guest execution engine with `W^X` (`NX`) enforcement, Xbox Series GDK `PE32+` IAT thunk trapping, PlayStation `ELF64` FreeBSD `SYSCALL` dispatch, and built-in playable controller-driven Xbox & PlayStation test executables.
+- **`crates/zf-studio`** — Zero-dependency **Desktop Emulator Studio GUI** (`zero-frontier ui` or double-clicking `zero-frontier.exe`), streaming live `x86_64`-rendered HDR frames to a borderless desktop window with physical Xbox / PS5 DualSense controller support (Gamepad API + WASD/Virtual Pad).
+- **`apps/zero-frontier-cli`** — `zero-frontier` desktop executable (`ui`, `doctor`, `kernels`, `inspect`, `gen-sample`, `play-test`, `run-demo`).
 
 ---
 

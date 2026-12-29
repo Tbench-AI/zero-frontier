@@ -3,24 +3,70 @@ use std::fs;
 use std::process;
 
 use zf_abi::{CallingConvention, CanonicalCallFrame, GuestRegsX64};
-use zf_core::{ConsolePlatform, HostHardwareProfile};
+use zf_core::{ConsolePlatform, HostHardwareProfile, UnifiedPadState};
+use zf_cpu::{
+    build_playable_playstation_elf64_game, build_playable_xbox_gdk_game_pe64,
+    execute_guest_game_frame,
+};
 use zf_gpu::{ConsoleGpuCommand, DesktopRenderGraph, GuestFrameInputs};
 use zf_hle::HleKernel;
 use zf_loader::{build_minimal_elf64_orbis, build_minimal_pe64_gdk, parse_executable};
 use zf_shader::gfx10_asm;
+use zf_studio::{run_desktop_studio, StudioConfig};
 use zf_zero_kernels::VERIFIED_KERNEL_CATALOG;
 
 fn print_usage() {
     println!(
-        "Zero-Frontier v0.1.0 — Clean-Room Multi-Console Desktop Runtime (Rust + Tbench Zero)\n\
+        "Zero-Frontier v0.2.0 — Clean-Room Multi-Console Desktop Emulator Runtime (Rust + Tbench Zero)\n\
          \n\
          USAGE:\n\
+           zero-frontier ui [--port PORT] [--no-open]   (Launch Desktop Emulator Application GUI)\n\
            zero-frontier doctor [--json]\n\
            zero-frontier kernels [--json]\n\
            zero-frontier inspect <executable-path> [--json]\n\
-           zero-frontier gen-sample <xbox-gdk|ps-orbis> <output-path>\n\
+           zero-frontier gen-sample <xbox-gdk|ps-orbis|xbox-game|ps5-game> <output-path>\n\
+           zero-frontier play-test [--platform xbox|ps4|ps5] [--lx X] [--ly Y] [--btn MASK] [--dump-ppm <path>] [--json]\n\
            zero-frontier run-demo [--platform xbox|ps4|ps5] [--width W] [--height H] [--dump-ppm <path>] [--json]\n"
     );
+}
+
+fn cmd_ui(args: &[String]) -> i32 {
+    let mut port = 0u16;
+    let mut open_window = true;
+    let mut max_requests: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--no-open" => {
+                open_window = false;
+                i += 1;
+            }
+            "--max-requests" if i + 1 < args.len() => {
+                max_requests = args[i + 1].parse().ok();
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    match run_desktop_studio(StudioConfig {
+        port,
+        open_window,
+        max_requests,
+    }) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("error: failed starting Desktop Emulator Studio: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_doctor(json: bool) -> i32 {
@@ -60,7 +106,11 @@ fn cmd_kernels(json: bool) -> i32 {
     if json {
         println!("[");
         for (i, k) in VERIFIED_KERNEL_CATALOG.iter().enumerate() {
-            let comma = if i + 1 < VERIFIED_KERNEL_CATALOG.len() { "," } else { "" };
+            let comma = if i + 1 < VERIFIED_KERNEL_CATALOG.len() {
+                ","
+            } else {
+                ""
+            };
             println!(
                 "  {{\"name\": \"{}\", \"summary\": \"{}\", \"vulkan_bytes\": {}, \"metal_bytes\": {}, \"cuda_sm90_bytes\": {}, \"rocm_hip_bytes\": {}}}{}",
                 k.name,
@@ -143,12 +193,16 @@ fn cmd_inspect(path: &str, json: bool) -> i32 {
 }
 
 fn cmd_gen_sample(kind: &str, out_path: &str) -> i32 {
-    let stub = [0x48, 0x31, 0xC0, 0xC3]; // xor rax, rax; ret
+    let stub = [0x48, 0x31, 0xC0, 0xC3];
     let bytes = match kind {
         "xbox-gdk" => build_minimal_pe64_gdk(&stub),
         "ps-orbis" => build_minimal_elf64_orbis(&stub),
+        "xbox-game" => build_playable_xbox_gdk_game_pe64(),
+        "ps5-game" => build_playable_playstation_elf64_game(true),
         _ => {
-            eprintln!("error: unknown sample kind `{kind}` (expected `xbox-gdk` or `ps-orbis`)");
+            eprintln!(
+                "error: unknown sample kind `{kind}` (expected `xbox-gdk`, `ps-orbis`, `xbox-game`, or `ps5-game`)"
+            );
             return 2;
         }
     };
@@ -156,7 +210,107 @@ fn cmd_gen_sample(kind: &str, out_path: &str) -> i32 {
         eprintln!("error: failed writing `{out_path}`: {e}");
         return 2;
     }
-    println!("Generated clean-room `{kind}` sample executable -> {out_path} ({} bytes)", bytes.len());
+    println!(
+        "Generated clean-room `{kind}` executable -> {out_path} ({} bytes)",
+        bytes.len()
+    );
+    0
+}
+
+fn cmd_play_test(args: &[String]) -> i32 {
+    let mut plat_tag = "xbox";
+    let mut lx = 0.0f32;
+    let mut ly = 0.0f32;
+    let mut btn = 0u32;
+    let mut dump_ppm: Option<String> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--platform" if i + 1 < args.len() => {
+                plat_tag = args[i + 1].as_str();
+                i += 2;
+            }
+            "--lx" if i + 1 < args.len() => {
+                lx = args[i + 1].parse().unwrap_or(0.0);
+                i += 2;
+            }
+            "--ly" if i + 1 < args.len() => {
+                ly = args[i + 1].parse().unwrap_or(0.0);
+                i += 2;
+            }
+            "--btn" if i + 1 < args.len() => {
+                btn = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--dump-ppm" if i + 1 < args.len() => {
+                dump_ppm = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let raw_bin = match plat_tag {
+        "xbox" | "xbox-gdk" => build_playable_xbox_gdk_game_pe64(),
+        "ps4" | "orbis" => build_playable_playstation_elf64_game(false),
+        "ps5" | "prospero" => build_playable_playstation_elf64_game(true),
+        other => {
+            eprintln!("error: unknown platform `{other}`");
+            return 2;
+        }
+    };
+
+    let pad = UnifiedPadState {
+        buttons_mask: btn,
+        left_stick: (lx, ly),
+        ..Default::default()
+    };
+    let (rep, frame) = match execute_guest_game_frame(&raw_bin, pad, 1.25, 0.5, 0.65) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("error: guest x86_64 execution trapped: {e:?}");
+            return 1;
+        }
+    };
+
+    if let Some(ref p) = dump_ppm {
+        if let Err(e) = fs::write(p, frame.to_ppm_bytes()) {
+            eprintln!("error: failed writing PPM `{p}`: {e}");
+            return 2;
+        }
+    }
+
+    if json {
+        println!(
+            "{{\n  \"status\": \"ok\",\n  \"platform\": \"{}\",\n  \"instructions_executed\": {},\n  \"hle_calls_dispatched\": {},\n  \"exit_rax\": {},\n  \"player_x\": {},\n  \"player_y\": {},\n  \"resolution\": \"{}x{}\",\n  \"frame_sha256\": \"{}\",\n  \"audio_sha256\": \"{}\"\n}}",
+            rep.platform,
+            rep.instructions_executed,
+            rep.hle_calls_dispatched,
+            rep.exit_rax,
+            rep.player_pos.0,
+            rep.player_pos.1,
+            frame.width,
+            frame.height,
+            frame.frame_sha256,
+            frame.audio_sha256
+        );
+    } else {
+        println!("Zero-Frontier Live x86_64 Guest Game Frame Verified");
+        println!("  Platform             : {}", rep.platform);
+        println!("  Entry Point VA       : 0x{:016x}", rep.entry_point_va);
+        println!("  x86_64 Instructions  : {}", rep.instructions_executed);
+        println!("  HLE OS/GPU Dispatches: {}", rep.hle_calls_dispatched);
+        println!("  Player Sprite Pos    : ({}, {})", rep.player_pos.0, rep.player_pos.1);
+        println!("  Framebuffer SHA-256  : {}", frame.frame_sha256);
+    }
     0
 }
 
@@ -209,14 +363,16 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         return 2;
     }
 
-    // 1. Synthesize & map clean-room guest image + dispatch HLE initialization
     let raw_bin = match platform {
         ConsolePlatform::XboxSeriesGdk => build_minimal_pe64_gdk(&[0x48, 0x31, 0xC0, 0xC3]),
         _ => build_minimal_elf64_orbis(&[0x48, 0x31, 0xC0, 0xC3]),
     };
     let loaded = parse_executable(&raw_bin).expect("clean-room image parse");
     let mut hle = HleKernel::new(platform, ".");
-    let mapped_segments = hle.memory.map_loaded_image(&loaded, &raw_bin).expect("W^X segment map");
+    let mapped_segments = hle
+        .memory
+        .map_loaded_image(&loaded, &raw_bin)
+        .expect("W^X segment map");
 
     let regs = GuestRegsX64::default();
     let call_frame = CanonicalCallFrame::from_guest_call(
@@ -235,7 +391,6 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         }
     }
 
-    // 2. Synthesize console tiled HDR frame & run full Z3-verified Zero render graph
     let inputs = GuestFrameInputs::synthesize_cleanroom_scene(width, height, 1024);
     let commands = vec![
         ConsoleGpuCommand::BindGfx10Shader {
@@ -293,28 +448,34 @@ fn cmd_run_demo(args: &[String]) -> i32 {
         println!("  Guest Platform       : {}", platform);
         println!("  W^X Mapped Segments  : {}", mapped_segments);
         println!("  Output Resolution    : {}x{}", rendered.width, rendered.height);
-        println!("  Translated SPIR-V    : {} words (SPIR-V 1.3)", rendered.translated_spirv_words);
+        println!(
+            "  Translated SPIR-V    : {} words (SPIR-V 1.3)",
+            rendered.translated_spirv_words
+        );
         println!("  Framebuffer SHA-256  : {}", rendered.frame_sha256);
         println!("  Stereo Audio SHA-256 : {}", rendered.audio_sha256);
         println!("  Pipeline Total Time  : {} us", rendered.telemetry.total_us());
-        for span in &rendered.telemetry.spans {
-            println!("    - {:<26}: {} us", span.pass_name, span.duration_us);
-        }
-        if let Some(p) = dump_ppm {
-            println!("  Dumped RGB24 PPM     : {p}");
-        }
     }
     0
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+    if args.is_empty() {
+        // Double-clicking zero-frontier.exe on desktop launches the Emulator Studio GUI!
+        let code = cmd_ui(&[]);
+        if code != 0 {
+            process::exit(code);
+        }
+        return;
+    }
+    if args[0] == "--help" || args[0] == "-h" {
         print_usage();
         return;
     }
     let json = args.iter().any(|a| a == "--json");
     let code = match args[0].as_str() {
+        "ui" | "studio" => cmd_ui(&args[1..]),
         "doctor" => cmd_doctor(json),
         "kernels" => cmd_kernels(json),
         "inspect" => {
@@ -327,12 +488,13 @@ fn main() {
         }
         "gen-sample" => {
             if args.len() < 3 {
-                eprintln!("error: `gen-sample` requires <xbox-gdk|ps-orbis> <output-path>");
+                eprintln!("error: `gen-sample` requires <kind> <output-path>");
                 2
             } else {
                 cmd_gen_sample(&args[1], &args[2])
             }
         }
+        "play-test" => cmd_play_test(&args[1..]),
         "run-demo" => cmd_run_demo(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
