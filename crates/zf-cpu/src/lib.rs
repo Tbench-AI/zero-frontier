@@ -1705,8 +1705,9 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
     code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x43, 0x10]); // addss xmm0, [rbx+0x10] (ship_z)
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x43, 0x10]); // movss [rbx+0x10], xmm0
 
-    // score = int(ship_z) * 10
+    // score = int(ship_z) * 16
     code.extend_from_slice(&[0xF3, 0x0F, 0x2C, 0xC0]); // cvttss2si eax, xmm0
+    code.extend_from_slice(&[0xC1, 0xE0, 0x04]); // shl eax, 4
     code.extend_from_slice(&[0x89, 0x43, 0x20]); // mov [rbx+0x20], eax
 
     // Populate ZF3D Header at [rbx + 0x200] (15 vertices, 9 triangles = 3D Starfighter + 2 3D Portal Monolith Gates!)
@@ -1718,7 +1719,7 @@ fn emit_shared_3d_sse2_flight_engine(code: &mut Vec<u8>, pad_off: u8, is_xbox: b
     // Write current camera pose: cam_x = ship_x * 0.65 (smooth chase lag), cam_y = ship_y + 0.55, cam_z = ship_z - 3.60
     code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x08]); // movss xmm0, [rbx+0x08]
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x83, 0x10, 0x02, 0x00, 0x00]); // cam_x
-    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x43, 0x0C]); // movss xmm1, [rbx+0x0C]
+    code.extend_from_slice(&[0xF3, 0x0F, 0x10, 0x4B, 0x0C]); // movss xmm1, [rbx+0x0C]
     emit_mov_mem_rbx_f32(code, 0x38, 0.55);
     code.extend_from_slice(&[0xF3, 0x0F, 0x58, 0x4B, 0x38]); // addss xmm1, 0.55
     code.extend_from_slice(&[0xF3, 0x0F, 0x11, 0x8B, 0x14, 0x02, 0x00, 0x00]); // cam_y
